@@ -131,6 +131,47 @@ def predict(checkpoint: Path, input_path: Path, side: str | None = None, device:
     )
 
 
+def reference_read(work: Path, study: str) -> Prediction:
+    """The OAI readers' MOAKS grades and 3DReasonKnee's regions for one prepared scan, shaped like a
+    prediction so the same report can show them. ``study`` is a study id or a row number of the manifest."""
+    import json
+
+    from . import regions as R
+    from .data import load_prepared
+
+    manifest, targets, y = load_prepared(Path(work))
+    row = manifest.iloc[int(study)] if str(study).isdigit() else manifest[manifest.study_id == study].iloc[0]
+    z = np.load(row["file"])
+    vol, seg = z["image"], z["seg"]
+    if seg.size == 0:
+        raise ValueError(f"{row['study_id']} has no region mask")
+    geo = imaging.Geometry.from_dict(json.loads(str(z["geometry"])))
+    modeled = [t for t in targets if t.modeled]
+    yv = y.loc[row["study_id"]] if row["study_id"] in y.index else None
+    keep = [t for t in modeled if yv is not None and yv[t.name] >= 0]
+    K = max(t.n_classes for t in keep)
+    probs = np.zeros((len(keep), K), np.float32)
+    stride, cell = 2, 4
+    D, H, W = vol.shape
+    coarse = seg[::stride, cell // 2 :: cell, cell // 2 :: cell]
+    att = np.zeros((len(keep), *coarse.shape), np.float16)
+    for i, t in enumerate(keep):
+        probs[i, min(int(yv[t.name]), t.n_classes - 1)] = 1.0
+        if t.roi in ((R.GLOBAL,), (R.KNEE,)):
+            m = coarse != R.SEG_INDEX["background"]
+        else:
+            m = np.isin(coarse, [R.SEG_INDEX[n] for n in t.roi])
+        att[i] = m.astype(np.float16)
+    seg_show = np.where(seg == R.IGNORE, 0, seg).astype(np.uint8)
+    side = "Right" if geo.side == "R" else "Left"
+    return Prediction(
+        study={"patient_id": str(row["patient_id"]), "study_date": str(row.get("study_folder", "")),
+               "series_description": f"OAI {row.get('time', '')} DESS · reference read", "knee_side": side},
+        geometry=geo, volume=vol, regions=seg_show, targets=keep, probs=probs, attention=att, stride=stride,
+        thresholds={}, model_info={"backbone": "OAI readers", "epoch": None},
+    )
+
+
 def plugin_rows(pred: Prediction, reader: str = "AI") -> list[dict]:
     """Rows in the Weasis plugin's knee_moaks_long.csv layout, for the items that map faithfully."""
     from datetime import datetime

@@ -85,6 +85,7 @@ def payload(pred, eval_summary: dict | None = None, note: str = "") -> dict:
         "model": pred.model_info,
         "eval": ev,
         "note": note,
+        "mode": "reference" if pred.model_info.get("backbone") == "OAI readers" else "ai",
         "created": datetime.now().strftime("%d %b %Y, %H:%M"),
     }
 
@@ -168,6 +169,15 @@ cursor:pointer;font-size:12.5px;transition:border-color .15s}
 .meter i{position:absolute;left:0;top:0;bottom:0;border-radius:3px}
 .meter+small{display:block;color:var(--muted);font-size:10.5px;margin-top:2px}
 .collapsed .rows{display:none}
+.knee>div{min-width:0}
+.gh .s{min-width:0}
+.row>div:first-child{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.group .row.rest{display:none}
+.group.showall .row.rest{display:grid}
+.more{font-size:12px;color:var(--accent);cursor:pointer;padding:4px 8px;user-select:none}
+.group.showall .more{display:none}
+body.ref .meter,body.ref .meter+small,body.ref .key .pct{display:none}
+body.ref .row{grid-template-columns:1fr auto}
 footer{color:var(--muted);font-size:12px;padding:0 28px 30px;max-width:1100px}
 .stat{display:flex;gap:18px;flex-wrap:wrap}
 .stat div{display:flex;flex-direction:column}
@@ -180,7 +190,7 @@ footer{color:var(--muted);font-size:12px;padding:0 28px 30px;max-width:1100px}
 <div class="loading" id="loading">Loading the scan…</div>
 <header>
   <div class="logo"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"><path d="M8 3c0 4 1 6 4 7s4 3 4 6v5"/><path d="M8 21v-4c0-2 1-3 3-3"/><circle cx="12" cy="10.5" r="1.6" fill="#fff" stroke="none"/></svg></div>
-  <div><h1>Knee MOAKS · AI read</h1><div class="sub" id="studyline"></div></div>
+  <div><h1 id="title">Knee MOAKS · AI read</h1><div class="sub" id="studyline"></div></div>
   <div class="spacer"></div>
   <span class="chip" id="sidechip"></span>
   <span class="chip" id="modelchip"></span>
@@ -210,7 +220,7 @@ footer{color:var(--muted);font-size:12px;padding:0 28px 30px;max-width:1100px}
       <div class="selected" id="selected"><span class="sub">Pick a finding to see where the model looked.</span></div>
     </div>
     <div class="card" style="margin-top:20px">
-      <h2>Most likely findings</h2>
+      <h2 id="keyshead">Most likely findings</h2>
       <div class="keys" id="keys"></div>
     </div>
   </section>
@@ -272,6 +282,9 @@ function setup(){
   const m = DATA.model||{};
   $("#modelchip").innerHTML = "Model <b>"+(m.backbone||"")+"</b>"+(m.epoch?" · epoch "+m.epoch:"");
   if (DATA.note){ $("#banner").hidden=false; $("#banner").textContent=DATA.note; }
+  const REF = DATA.mode==="reference";
+  if (REF){ document.body.classList.add("ref"); $("#title").textContent="Knee MOAKS · Reference read"; $("#keyshead").textContent="Findings";
+    $("#modelchip").innerHTML="Grades from the <b>OAI readers</b>"; }
   if (DATA.eval && DATA.eval.auc!=null){
     $("#perfcard").hidden=false;
     const e=DATA.eval, f=v=>v==null?"–":v.toFixed(2);
@@ -280,7 +293,7 @@ function setup(){
       <div><b>${f(e.exact)}</b><small>Exact grade agreement</small></div>
       <div><b>${e.scans}</b><small>Held-out ${e.split} scans</small></div>`;
   }
-  $("#foot").innerHTML = "Research prototype. Grades are suggestions from a model trained on OAI MOAKS reads, for a trained reader to confirm. Not for clinical use. "+
+  $("#foot").innerHTML = REF ? "OAI MOAKS reference grades with 3DReasonKnee's region masks (nnU-Net, CC BY 4.0). Picking a finding shows the region it is read in. Left knees are shown mirrored so medial is always on the same side." : "Research prototype. Grades are suggestions from a model trained on OAI MOAKS reads, for a trained reader to confirm. Not for clinical use. "+
     "Heat maps show where in each region the model's attention was concentrated. Slice spacing "+DATA.spacing+" mm; left knees are shown mirrored so medial is always on the same side.";
   const sl = $("#slice"); sl.max = D-1; sl.value = st.d; sl.oninput = () => { st.d = +sl.value; draw(); };
   document.querySelectorAll("#layers button").forEach(b => b.onclick = () => {
@@ -377,8 +390,8 @@ function select(i, jump=true){
   if (jump){ [st.d,st.h,st.w] = t.peak; }
   const bars = t.probs.map((p,k)=>`<div style="height:${Math.max(4,p*34)}px;background:${(t.kind==='binary'||t.kind==='morph')?(k?GRADE[2]:GRADE[0]):gcol(k)}"><span>${(t.kind==='binary')?(k?'Yes':'No'):(t.kind==='morph'?(k?'#'+k:'Nl'):k)}</span></div>`).join("");
   $("#selected").innerHTML = `<div style="display:flex;justify-content:space-between;gap:12px;align-items:center">
-     <div><div class="t">${t.label}</div><div class="sub">${t.category} · predicted <b style="color:${valueColor(t)}">${valueText(t)}</b> · P(abnormal) ${(t.p*100).toFixed(0)}%${t.flag?" · above its threshold":""}</div></div>
-     <div class="bars" style="width:${Math.min(220,t.probs.length*30)}px;margin-bottom:14px">${bars}</div></div>`;
+     <div><div class="t">${t.label}</div><div class="sub">${t.category} · ${DATA.mode==="reference"?"reader grade":"predicted"} <b style="color:${valueColor(t)}">${valueText(t)}</b>${DATA.mode==="reference"?"":" · P(abnormal) "+(t.p*100).toFixed(0)+"%"+(t.flag?" · above its threshold":"")}</div></div>
+     ${DATA.mode==="reference"?"":`<div class="bars" style="width:${Math.min(220,t.probs.length*30)}px;margin-bottom:14px">${bars}</div>`}</div>`;
   draw();
 }
 function buildFindings(){
@@ -391,16 +404,19 @@ function buildFindings(){
     const abn = items.filter(([t])=>t.grade>0).sort((a,b)=>b[0].p-a[0].p);
     const summ = abn.length ? abn.slice(0,4).map(([t])=>shortName(t)+" "+valueText(t)).join(", ")+(abn.length>4?" …":"") : "No findings";
     const rows = el("div",{class:"rows"});
-    items.sort((a,b)=>b[0].p-a[0].p);
+    items.sort((a,b)=>(b[0].grade>0)-(a[0].grade>0) || b[0].p-a[0].p);
+    const nRest = items.filter(([t])=>!(t.grade>0||t.flag)).length;
     for (const [t,i] of items){
-      const row = el("div",{class:"row","data-i":i,onclick:()=>select(i)});
+      const row = el("div",{class:"row"+((t.grade>0||t.flag)?"":" rest"),"data-i":i,onclick:()=>select(i)});
       row.appendChild(el("div",{text:t.label,title:t.name}));
       row.appendChild(el("span",{class:"v",text:valueText(t),style:"background:"+valueColor(t)}));
       const meter = el("div",{},[el("div",{class:"meter"},[el("i",{style:`width:${(t.p*100).toFixed(0)}%;background:${t.flag?GRADE[2]:'#636366'}`})]), el("small",{text:"P(abnormal) "+(t.p*100).toFixed(0)+"%"})]);
       row.appendChild(meter);
       rows.appendChild(row);
     }
-    const g = el("div",{class:"group"+(abn.length?"":" collapsed")},[
+    if (nRest && nRest<items.length) rows.appendChild(el("div",{class:"more",text:`Show ${nRest} normal item${nRest>1?"s":""}`,
+      onclick:e=>e.currentTarget.closest(".group").classList.add("showall")}));
+    const g = el("div",{class:"group"+(abn.length?"":" collapsed showall")},[
       el("div",{class:"gh",onclick:e=>e.currentTarget.parentNode.classList.toggle("collapsed")},[
         el("span",{class:"pip",style:"background:"+gcol(worst)}), el("span",{class:"n",text:s.name}), el("span",{class:"s",text:summ})]),
       rows]);
@@ -417,7 +433,7 @@ function buildKeys(){
   if (!list.length){ box.appendChild(el("span",{class:"sub",text:"No finding passes its threshold."})); return; }
   for (const [t,i] of list) box.appendChild(el("div",{class:"key",onclick:()=>select(i)},[
     el("span",{class:"pip",style:"background:"+valueColor(t)}), el("span",{text:t.label+" · "+valueText(t)}),
-    el("span",{class:"sub",text:(t.p*100).toFixed(0)+"%"})]));
+    el("span",{class:"sub pct",text:(t.p*100).toFixed(0)+"%"})]));
 }
 // Knee map, same drawing as the Weasis plugin
 const SURF = {PM:"M170 42c-40 2-66 20-68 44 0 24 30 46 68 54z", PL:"M170 42c46 2 74 22 74 46-2 24-36 46-74 52z",

@@ -97,6 +97,8 @@ class KneeMoaksNet(nn.Module):
         self.register_buffer("valid", valid, persistent=False)
         self.query = nn.Parameter(torch.randn(T, E) * 0.02)
         self.W = nn.Parameter(torch.randn(T, K, E) * (1.0 / math.sqrt(E)))
+        # strongest response in the region: lets a small lesion count before attention has learned to find it
+        self.M = nn.Parameter(torch.randn(T, K, E) * (0.5 / math.sqrt(E)))
         self.G = nn.Parameter(torch.zeros(T, K, E))
         # start each target at its training prevalence
         b = torch.zeros(T, K)
@@ -106,6 +108,15 @@ class KneeMoaksNet(nn.Module):
         self.b = nn.Parameter(b)
 
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _region_max(E: torch.Tensor, gm: torch.Tensor) -> torch.Tensor:
+        """Per region group, the channel-wise maximum of the embedding over the region's cells: (B, G, Emb)."""
+        out = []
+        for g in range(gm.shape[1]):
+            w = gm[:, g : g + 1]  # B, 1, N
+            out.append((E + torch.log(w.clamp_min(1e-4)) * 10.0).amax(-1))
+        return torch.stack(out, 1)
 
     def feature_shape(self, D: int, H: int, W: int) -> tuple[int, int, int]:
         return (math.ceil(D / self.stride), H // 8, W // 8)
@@ -153,8 +164,14 @@ class KneeMoaksNet(nn.Module):
         att_logits = torch.einsum("te,ben->btn", self.query, E) / math.sqrt(E.shape[1])
         att = (att_logits + torch.log(roi.clamp_min(1e-4))).softmax(-1)
         pooled = torch.einsum("btn,ben->bte", att, E)
+        peak = self._region_max(E, gm)[:, self.target_group]  # B, T, Emb
         glob = (E * fg).sum(-1) / fg.sum(-1).clamp_min(1.0)
-        logits = torch.einsum("tke,bte->btk", self.W, pooled) + torch.einsum("tke,be->btk", self.G, glob) + self.b
+        logits = (
+            torch.einsum("tke,bte->btk", self.W, pooled)
+            + torch.einsum("tke,bte->btk", self.M, peak)
+            + torch.einsum("tke,be->btk", self.G, glob)
+            + self.b
+        )
         logits = logits.masked_fill(~self.valid, -1e4)
         out = {"logits": logits, "seg_logits": seg_logits}
         if return_maps:

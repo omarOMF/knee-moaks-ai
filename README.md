@@ -26,7 +26,7 @@ OAI sagittal 3D DESS ──► standardize ──► 2.5D CNN ──► feature 
 ```
 
 * **Reads like a radiologist.** The network first finds the MOAKS regions: 15 bone subregions, both menisci, the cruciates, the patellar tendon, Hoffa's fat pad and the effusion recess. Then it grades each item only from voxels inside that item's region. For example, the BML in the medial femur central subregion is graded from that subregion alone.
-- **Explainable by construction.** The heat map in the report is the attention weighting the grade was computed from, not a separate saliency map added afterwards.
+* **Explainable by construction.** The heat map in the report is the attention weighting the grade was computed from, not a separate saliency map added afterwards.
 * **Same split as the published benchmarks.** It uses 3DReasonKnee's subject-disjoint train/val/test split, so test results can be compared with:
   - 3DReasonKnee (2025): exact-grade accuracy 0.61;
   - Knee3DVLM (2026): macro AUC 0.79 over 57 normal/abnormal targets.
@@ -72,13 +72,16 @@ kneemoaks-ai inspect --reasonknee /data/3DReasonKnee/data
 kneemoaks-ai prepare --reasonknee /data/3DReasonKnee/data --oai /data/OAI \
     --masks /data/3DReasonKnee/masks --out work --config configs/default.yaml --workers 8
 
-# 3. train (about 1–2 h per 10 epochs on one A100 with all ~6,000 training scans)
+# 3. look at any prepared scan with its OAI reference grades and regions (no model, no GPU)
+kneemoaks-ai show --work work --study 0 --out reference --open
+
+# 4. train (about 1–2 h per 10 epochs on one A100 with all ~6,000 training scans)
 kneemoaks-ai train --work work --out runs/r34
 
-# 4. held-out results with participant-level bootstrap confidence intervals
+# 5. held-out results with participant-level bootstrap confidence intervals
 kneemoaks-ai evaluate --work work --checkpoint runs/r34/best.pt
 
-# 5. score any knee: an OAI or other DICOM folder, or a NIfTI file
+# 6. score any knee: an OAI or other DICOM folder, or a NIfTI file
 kneemoaks-ai predict --checkpoint runs/r34/best.pt --input /path/to/study --out report_9001695 --open
 ```
 

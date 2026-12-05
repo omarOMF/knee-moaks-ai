@@ -5,6 +5,7 @@
   kneemoaks-ai train     --work WORK --out RUN              train the model
   kneemoaks-ai evaluate  --work WORK --checkpoint RUN/best.pt     held-out agreement with the readers
   kneemoaks-ai predict   --checkpoint RUN/best.pt --input SCAN --out DIR   score one knee, write the report
+  kneemoaks-ai show      --work WORK --study ID --out DIR    a scan with its reference MOAKS read (no model)
   kneemoaks-ai demo      [--out DIR]                        the whole pipeline on synthetic knees
 """
 
@@ -91,6 +92,21 @@ def _find_eval(ckpt: Path) -> dict | None:
     return None
 
 
+def cmd_show(a):
+    from .predict import reference_read
+    from .report import write_report
+
+    pred = reference_read(Path(a.work), a.study)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    f = write_report(pred, out / "reference.html",
+                     note="Reference read: the OAI readers' MOAKS grades and 3DReasonKnee's regions (no model). "
+                          "Picking a finding shows the region it was read in.")
+    _log(f"Report: {f}")
+    if a.open:
+        webbrowser.open(f.resolve().as_uri())
+
+
 def cmd_demo(a):
     from .evaluate import evaluate
     from .predict import predict, write_outputs
@@ -172,6 +188,13 @@ def main(argv=None):
     s.add_argument("--device")
     s.add_argument("--open", action="store_true", help="open the report in the browser")
     s.set_defaults(fn=cmd_predict)
+
+    s = sub.add_parser("show", help="a prepared scan with its reference MOAKS read and regions, no model")
+    s.add_argument("--work", required=True)
+    s.add_argument("--study", default="0", help="study id (patient/visit/date_series_side) or row number")
+    s.add_argument("--out", required=True)
+    s.add_argument("--open", action="store_true")
+    s.set_defaults(fn=cmd_show)
 
     s = sub.add_parser("demo", help="run everything on synthetic knees")
     s.add_argument("--out", default="kneemoaks-demo")
