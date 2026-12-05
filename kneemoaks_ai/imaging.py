@@ -85,36 +85,150 @@ def side_from_header(ds) -> str | None:
     return None
 
 
+NOT_DICOM = {".txt", ".xml", ".json", ".csv", ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".pdf", ".html", ".htm",
+             ".zip", ".gz", ".nii", ".nrrd", ".mha", ".exe", ".dll", ".inf", ".ini", ".db", ".log", ".md", ".py"}
+
+
+def _orientation(ds) -> list[float] | None:
+    """ImageOrientationPatient, also from the functional groups of enhanced (multi-frame) DICOM."""
+    if "ImageOrientationPatient" in ds:
+        return [float(v) for v in ds.ImageOrientationPatient]
+    for seq in ("SharedFunctionalGroupsSequence", "PerFrameFunctionalGroupsSequence"):
+        try:
+            return [float(v) for v in ds[seq][0].PlaneOrientationSequence[0].ImageOrientationPatient]
+        except Exception:  # noqa: BLE001 - not there
+            continue
+    return None
+
+
+def _thickness(ds) -> float:
+    if "SliceThickness" in ds and ds.SliceThickness:
+        return float(ds.SliceThickness)
+    for seq in ("SharedFunctionalGroupsSequence", "PerFrameFunctionalGroupsSequence"):
+        try:
+            return float(ds[seq][0].PixelMeasuresSequence[0].SliceThickness)
+        except Exception:  # noqa: BLE001
+            continue
+    return 0.0
+
+
 def plane_of(ds) -> str:
-    """'sagittal', 'coronal' or 'axial' from ImageOrientationPatient."""
-    try:
-        o = np.array([float(v) for v in ds.ImageOrientationPatient])
-    except Exception:  # noqa: BLE001
+    """'sagittal', 'coronal' or 'axial' from the image orientation."""
+    o = _orientation(ds)
+    if o is None:
         return "unknown"
-    n = np.abs(np.cross(o[:3], o[3:]))
+    n = np.abs(np.cross(np.array(o[:3]), np.array(o[3:])))
     return ("sagittal", "coronal", "axial")[int(np.argmax(n))]
 
 
-def list_series(root: Path) -> list[dict]:
-    """Every DICOM series under a folder, with its description, plane, slice count and slice thickness."""
+def _read_dicom_header(f: Path):
+    """The header of a DICOM image file, or None for anything else."""
+    import pydicom
+    from pydicom.errors import InvalidDicomError
+
+    try:
+        ds = pydicom.dcmread(str(f), stop_before_pixels=True)
+    except InvalidDicomError:
+        try:  # old files without the 128-byte preamble
+            ds = pydicom.dcmread(str(f), stop_before_pixels=True, force=True)
+        except Exception:  # noqa: BLE001
+            return None
+        if "SOPClassUID" not in ds and "Rows" not in ds:
+            return None
+    except Exception:  # noqa: BLE001 - unreadable
+        return None
+    if "Rows" not in ds:  # DICOMDIR, reports, presentation states
+        return None
+    return ds
+
+
+def scan_dicom(root: Path, min_slices: int = 5, log=None) -> list[dict]:
+    """Every image series under a folder, grouped by SeriesInstanceUID whatever the folder layout or file names.
+
+    Each entry: description, plane, slices, thickness, side, header, files, and ``path`` (a folder
+    holding only this series, made with links when the series shares a folder with others).
+    """
+    groups: dict[str, dict] = {}
+    seen = skipped = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != "__MACOSX"]
+        for name in filenames:
+            f = Path(dirpath) / name
+            if name.startswith(".") or f.suffix.lower() in NOT_DICOM or name.upper() == "DICOMDIR":
+                continue
+            seen += 1
+            ds = _read_dicom_header(f)
+            if ds is None:
+                skipped += 1
+                continue
+            uid = str(getattr(ds, "SeriesInstanceUID", "") or f"{dirpath}#{getattr(ds, 'SeriesNumber', '')}")
+            g = groups.setdefault(uid, {"header": ds, "files": [], "frames": 0})
+            g["files"].append(f)
+            g["frames"] += int(getattr(ds, "NumberOfFrames", 1) or 1)
     out = []
-    for dirpath, _, filenames in os.walk(root):
-        if not filenames:
+    for uid, g in groups.items():
+        ds = g["header"]
+        if _orientation(ds) is None or g["frames"] < min_slices:
             continue
-        ds = read_header(Path(dirpath))
-        if ds is None or not hasattr(ds, "ImageOrientationPatient"):
-            continue
-        n = len(dicom_files(Path(dirpath)))
         out.append({
-            "path": Path(dirpath),
-            "description": str(getattr(ds, "SeriesDescription", "") or ""),
+            "uid": uid,
+            "description": str(getattr(ds, "SeriesDescription", "") or getattr(ds, "ProtocolName", "") or ""),
             "plane": plane_of(ds),
-            "slices": n,
-            "thickness": float(getattr(ds, "SliceThickness", 0) or 0),
+            "slices": g["frames"],
+            "thickness": _thickness(ds),
             "side": side_from_header(ds),
             "header": ds,
+            "files": sorted(g["files"]),
+            "path": _series_folder(g["files"]),
         })
-    return out
+    if log and not out:
+        log(f"Looked at {seen} files: {seen - skipped} DICOM images, {skipped} not DICOM images; "
+            f"{len(groups)} series, none with orientation and at least {min_slices} slices.")
+    return sorted(out, key=lambda s: str(s["path"]))
+
+
+def _series_folder(files: list[Path]) -> Path:
+    """A folder with exactly these files: their own folder if they fill it, else a folder of links."""
+    import tempfile
+
+    parent = files[0].parent
+    if all(f.parent == parent for f in files):
+        others = [f for f in parent.iterdir() if f.is_file() and not f.name.startswith(".") and f not in set(files)
+                  and f.suffix.lower() not in NOT_DICOM and f.name.upper() != "DICOMDIR"]
+        if not others:
+            return parent
+    d = Path(tempfile.mkdtemp(prefix="kneemoaks_series_"))
+    for i, f in enumerate(files):
+        (d / f"{i:05d}_{f.name}").symlink_to(f.resolve())
+    return d
+
+
+def list_series(root: Path) -> list[dict]:
+    return scan_dicom(root)
+
+
+def series_to_nifti(series: dict, out_file: Path) -> Path:
+    """Convert one series: dicom2nifti first, SimpleITK (GDCM) if that fails, e.g. for some enhanced DICOM."""
+    out_file = Path(out_file)
+    try:
+        return dicom_to_nifti(series["path"], out_file)
+    except Exception as first:  # noqa: BLE001
+        import SimpleITK as sitk
+
+        try:
+            files = [str(f) for f in series["files"]]
+            if len(files) == 1:
+                img = sitk.ReadImage(files[0])
+            else:
+                r = sitk.ImageSeriesReader()
+                names = r.GetGDCMSeriesFileNames(str(series["path"]), series.get("uid", ""))
+                r.SetFileNames(list(names) or files)
+                img = r.Execute()
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            sitk.WriteImage(img, str(out_file))
+            return out_file
+        except Exception as second:  # noqa: BLE001
+            raise RuntimeError(f"could not convert the series: {first}; {second}") from second
 
 
 def best_series(series: list[dict]) -> dict | None:

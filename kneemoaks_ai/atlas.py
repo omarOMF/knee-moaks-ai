@@ -243,3 +243,22 @@ def _as_affine(tx):
     if isinstance(tx, sitk.CompositeTransform):
         tx = tx.GetBackTransform()
     return sitk.AffineTransform(tx)
+
+
+def guess_side(nifti: Path, atlas: dict | None = None) -> tuple[str, float]:
+    """Which knee this is, from the anatomy: fit the atlas to the scan read as a left and as a right
+    knee; the mirrored reading fits worse (the fibula and condyles end up on the wrong side).
+    Returns the side and the margin between the two fits (larger is surer)."""
+    import SimpleITK as sitk
+
+    atlas = atlas or load()
+    moving = _img(atlas["image"], SPACING)
+    scores = {}
+    for side in ("L", "R"):
+        vol, _, _ = imaging.standardize(nifti, side, SPACING, ATLAS_SHAPE)
+        fixed = _img(vol, SPACING)
+        init = sitk.CenteredTransformInitializer(fixed, moving, sitk.AffineTransform(3),
+                                                 sitk.CenteredTransformInitializerFilter.MOMENTS)
+        _, scores[side] = _register(fixed, moving, init, iters=120, shrink=(4, 2))
+    best = min(scores, key=scores.get)  # mutual information is reported negated: lower is better
+    return best, abs(scores["L"] - scores["R"])

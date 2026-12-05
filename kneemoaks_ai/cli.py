@@ -110,29 +110,40 @@ def cmd_show(a):
 
 
 def _unzip(path: Path) -> Path:
+    """A folder for a zip (zips inside it are unpacked too)."""
     import tempfile
     import zipfile
 
-    if path.is_file() and path.suffix.lower() == ".zip":
-        d = Path(tempfile.mkdtemp(prefix="kneemoaks_dicom_"))
-        with zipfile.ZipFile(path) as z:
-            z.extractall(d)
-        return d
-    return path
+    if not (path.is_file() and path.suffix.lower() == ".zip"):
+        return path
+    d = Path(tempfile.mkdtemp(prefix="kneemoaks_dicom_"))
+    with zipfile.ZipFile(path) as z:
+        z.extractall(d)
+    for _ in range(2):
+        inner = [p for p in d.rglob("*.zip") if "__MACOSX" not in p.parts]
+        if not inner:
+            break
+        for p in inner:
+            with zipfile.ZipFile(p) as z:
+                z.extractall(p.with_suffix(""))
+            p.unlink()
+    return d
 
 
 def cmd_series(a):
     from .imaging import best_series, list_series
 
+    from .imaging import scan_dicom
+
     root = _unzip(Path(a.input))
-    ss = list_series(root)
+    ss = scan_dicom(root, log=_log)
     best = best_series(ss)
     for s in ss:
         mark = "→" if s is best else " "
         _log(f"{mark} {s['description'] or '(no description)':<34} {s['plane']:<9} {s['slices']:>4} slices  "
-             f"{s['thickness']:.1f} mm  side {s['side'] or '?'}   {s['path']}")
+             f"{s['thickness']:.1f} mm  side {s['side'] or '?'}")
     if not ss:
-        _log("No DICOM series found.")
+        _log("No DICOM image series found.")
 
 
 def cmd_regions(a):
@@ -145,20 +156,29 @@ def cmd_regions(a):
         nifti, info = root, {"source": str(root)}
         side = a.side
     else:
-        ss = imaging.list_series(root)
+        ss = ss_all = imaging.scan_dicom(root, log=_log)
         if a.series:
-            ss = [s for s in ss if a.series.lower() in (s["description"] + str(s["path"])).lower()]
+            ss = [s for s in ss if a.series.lower() in s["description"].lower()]
         s = imaging.best_series(ss)
         if s is None:
             sys.exit(f"No DICOM series found in {a.input}")
-        _log(f"Series: {s['description'] or s['path'].name} ({s['plane']}, {s['slices']} slices, {s['thickness']:.1f} mm)")
+        _log(f"Series: {s['description'] or 'no description'} ({s['plane']}, {s['slices']} slices, {s['thickness']:.1f} mm)")
         side = a.side or s["side"]
+        if side is None:  # another series of the same study may say
+            same = [x["side"] for x in ss_all if x["side"] and
+                    getattr(x["header"], "StudyInstanceUID", None) == getattr(s["header"], "StudyInstanceUID", 1)]
+            side = same[0] if same else None
+            if side:
+                _log(f"Knee side from another series of the study: {'right' if side == 'R' else 'left'}")
         info = _study_info(s["header"], s["path"])
         import tempfile
 
-        nifti = imaging.dicom_to_nifti(s["path"], Path(tempfile.mkdtemp(prefix="kneemoaks_")) / "volume.nii.gz")
+        nifti = imaging.series_to_nifti(s, Path(tempfile.mkdtemp(prefix="kneemoaks_")) / "volume.nii.gz")
     if side is None:
-        sys.exit("Couldn't tell which knee this is from the DICOM header: add --side R or --side L")
+        _log("The DICOM header doesn't say which knee this is; telling from the anatomy…")
+        side, margin = atlas.guess_side(nifti)
+        _log(f"  looks like a {'right' if side == 'R' else 'left'} knee"
+             + ("" if margin > 0.15 else " (not certain: if the regions look mirrored, rerun with --side R or --side L)"))
     side = imaging.side_code(side)
     vol, _, _ = imaging.standardize(nifti, side, atlas.SPACING, atlas.ATLAS_SHAPE)
     _log("Fitting the atlas knee onto this knee (about 1–2 minutes)…")

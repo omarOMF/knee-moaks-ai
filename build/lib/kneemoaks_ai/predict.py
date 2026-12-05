@@ -83,20 +83,17 @@ def resolve_input(path: Path, side: str | None, prefer=("DESS",)) -> tuple[Path,
         return path, imaging.side_code(side), {"source": str(path)}, None
     if not path.is_dir():
         raise FileNotFoundError(path)
-    if imaging.dicom_files(path) and imaging.read_header(path) is not None:
-        series, ds = path, imaging.read_header(path)
-    else:
-        found = imaging.find_series(path, prefer)
-        if not found:
-            found = imaging.find_series(path, ("SAG",))
-        if not found:
-            raise FileNotFoundError(f"no {'/'.join(prefer)} or sagittal series under {path}")
-        series, ds = found[0]
+    found = imaging.scan_dicom(path)
+    dess = [x for x in found if any(p.upper() in x["description"].upper() for p in prefer)]
+    chosen = imaging.best_series(dess or found)
+    if chosen is None:
+        raise FileNotFoundError(f"no DICOM image series under {path}")
+    series, ds = chosen["path"], chosen["header"]
     s = side or imaging.side_from_header(ds)
     if s is None:
         raise ValueError("could not tell the knee side from the DICOM header; give --side R or L")
     tmp = Path(tempfile.mkdtemp(prefix="kneemoaks_")) / "volume.nii.gz"
-    nifti = imaging.dicom_to_nifti(series, tmp)
+    nifti = imaging.series_to_nifti(chosen, tmp)
     return nifti, imaging.side_code(s), _study_info(ds, series), series
 
 
