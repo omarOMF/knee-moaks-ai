@@ -10,10 +10,13 @@ Registration (SimpleITK, Mattes mutual information, so the two scans may have di
 1. both knees are standardized the same way (RAS, left knees mirrored, isotropic grid), so they
    start out roughly aligned;
 2. a global affine, from the centres of mass;
-3. one affine per bone (femur, tibia, patella), each driven by the image around that bone only,
-   because the knee's flexion and the patella's position differ between people;
-4. regions are carried by their bone's transform; soft tissue by the tibia's (menisci, cruciates,
-   tibial cartilage) or the global one (patellar tendon, Hoffa's fat pad).
+3. one affine each for femur and tibia, each driven by the image around that bone only, because
+   knee flexion differs between scans;
+4. the patella: its height on the femur changes a lot with flexion (it rides up as the knee
+   straightens), so positions in front of the femur are searched over a wide range before fine-tuning;
+5. regions are carried by their bone's transform; menisci, cruciates and tibial cartilage by the
+   tibia's; the patellar tendon and Hoffa's fat pad by a blend running from the patella's
+   transform at the top to the tibia's at the bottom.
 
 The result is an approximation for display, not a segmentation to measure from.
 """
@@ -33,6 +36,7 @@ from . import regions as R
 
 ATLAS_REPO = "https://github.com/mhalle/spl-knee-atlas"
 ATLAS_SHAPE = (192, 192, 192)
+TARGET_SHAPE = (192, 224, 224)  # a wider view of the scan, so the patella and tendon are not clipped
 FEMUR, TIBIA, PATELLA, FIBULA = 95, 96, 98, 97
 FEM_CART, LAT_TIB_CART, MED_TIB_CART, PAT_CART = 83, 84, 85, 86
 LAT_MEN, MED_MEN, ACL, PCL, PAT_TENDON, HOFFA = 81, 82, 31, 32, 35, 9
@@ -201,6 +205,121 @@ def _warp_labels(lab: np.ndarray, tx, reference, spacing: float) -> np.ndarray:
     return sitk.GetArrayFromImage(w)
 
 
+def _metric(fixed, moving, tx, mask) -> float:
+    import SimpleITK as sitk
+
+    reg = sitk.ImageRegistrationMethod()
+    reg.SetMetricAsMattesMutualInformation(numberOfHistogramBins=32)
+    reg.SetMetricSamplingStrategy(reg.NONE)
+    reg.SetMetricMovingMask(mask)
+    reg.SetInterpolator(sitk.sitkLinear)
+    reg.SetInitialTransform(tx)
+    try:
+        return reg.MetricEvaluate(fixed, moving)
+    except RuntimeError:  # the mask fell outside the scan
+        return 0.0
+
+
+def _shifted(base, shift_mm) -> "sitk.AffineTransform":
+    """base, with the structure moved by shift_mm in the scan: p -> base(p - shift)."""
+    import SimpleITK as sitk
+
+    tx = sitk.AffineTransform(base)
+    A = np.array(tx.GetMatrix()).reshape(3, 3)
+    tx.SetTranslation(tuple(np.array(tx.GetTranslation()) - A @ np.asarray(shift_mm, float)))
+    return tx
+
+
+def _search_patella(fixed, moving, femur_tx, mask, patella_centre_mm, log):
+    """Start the patella where the femur's fit puts it, try nearby heights and depths (its position on
+    the femur changes with flexion), then fine-tune by translation only. Positions that would put the
+    patella outside the scan or off the knee are rejected."""
+    import SimpleITK as sitk
+
+    arr = sitk.GetArrayViewFromImage(fixed)
+    body = float(np.percentile(arr[arr > 0], 20)) if (arr > 0).any() else 1.0
+    size = np.array(fixed.GetSize()) * np.array(fixed.GetSpacing())
+
+    def lands_on_knee(tx) -> bool:
+        p = np.array(tx.GetInverse().TransformPoint(tuple(patella_centre_mm)))
+        if np.any(p < 8) or np.any(p > size - 8):
+            return False
+        i = np.round(p / np.array(fixed.GetSpacing())).astype(int)  # (x, y, z) -> array [z, y, x]
+        return arr[i[2], i[1], i[0]] > body
+
+    fg = sitk.Cast(fixed > body * 0.5, sitk.sitkUInt8)
+    small_f, small_m = sitk.Shrink(fixed, [2, 2, 2]), sitk.Shrink(moving, [2, 2, 2])
+    small_mask, small_fg = sitk.Shrink(mask, [2, 2, 2]), sitk.Shrink(fg, [2, 2, 2])
+
+    def metric(tx):
+        reg = sitk.ImageRegistrationMethod()
+        reg.SetMetricAsMattesMutualInformation(numberOfHistogramBins=32)
+        reg.SetMetricSamplingStrategy(reg.NONE)
+        reg.SetMetricMovingMask(small_mask)
+        reg.SetMetricFixedMask(small_fg)
+        reg.SetInterpolator(sitk.sitkLinear)
+        reg.SetInitialTransform(tx)
+        try:
+            return reg.MetricEvaluate(small_f, small_m)
+        except RuntimeError:
+            return 0.0
+
+    best, best_m, best_shift = _as_affine(femur_tx), metric(femur_tx), (0, 0)
+    # physical axes of the standardized grid: x = anterior->posterior, y = superior->inferior
+    for dy in range(-24, 25, 4):
+        for dx in range(-12, 9, 4):
+            tx = _shifted(femur_tx, (dx, dy, 0))
+            if not lands_on_knee(tx):
+                continue
+            m = metric(tx)
+            if m < best_m:
+                best, best_m, best_shift = tx, m, (dx, dy)
+    # fine-tune: translation only, on top of the best position
+    try:
+        reg = sitk.ImageRegistrationMethod()
+        reg.SetMetricAsMattesMutualInformation(numberOfHistogramBins=32)
+        reg.SetMetricSamplingStrategy(reg.REGULAR)
+        reg.SetMetricSamplingPercentage(0.5)
+        reg.SetMetricMovingMask(mask)
+        reg.SetMetricFixedMask(fg)
+        reg.SetInterpolator(sitk.sitkLinear)
+        reg.SetOptimizerAsRegularStepGradientDescent(learningRate=2.0, minStep=0.05, numberOfIterations=80)
+        reg.SetMovingInitialTransform(best)
+        reg.SetInitialTransform(sitk.TranslationTransform(3), inPlace=False)
+        reg.SetShrinkFactorsPerLevel([2, 1])
+        reg.SetSmoothingSigmasPerLevel([1, 0])
+        t = reg.Execute(fixed, moving)
+        off = np.array(sitk.TranslationTransform(t).GetOffset()) if not isinstance(t, sitk.CompositeTransform) \
+            else np.array(sitk.TranslationTransform(t.GetBackTransform()).GetOffset())
+        if np.linalg.norm(off) < 8:
+            refined = _shifted(best, -off)
+            if lands_on_knee(refined):
+                best = refined
+    except RuntimeError:
+        pass
+    log(f"  patella: moved {best_shift[1]:+d} mm in height, {best_shift[0]:+d} mm in depth from where the femur put it")
+    return best
+
+
+def _blend_warp(lab: np.ndarray, tx_top, tx_bottom, top_h: float, bottom_h: float, reference, spacing: float) -> np.ndarray:
+    """Warp labels with a transform that goes from tx_top (above top_h) to tx_bottom (below bottom_h),
+    blended in between: for the patellar tendon and Hoffa's fat pad, which run from patella to tibia."""
+    import SimpleITK as sitk
+
+    f_top = sitk.TransformToDisplacementField(tx_top, sitk.sitkVectorFloat64, reference.GetSize(),
+                                              reference.GetOrigin(), reference.GetSpacing(), reference.GetDirection())
+    f_bot = sitk.TransformToDisplacementField(tx_bottom, sitk.sitkVectorFloat64, reference.GetSize(),
+                                              reference.GetOrigin(), reference.GetSpacing(), reference.GetDirection())
+    a_top = sitk.GetArrayFromImage(f_top)  # (d, h, w, 3)
+    a_bot = sitk.GetArrayFromImage(f_bot)
+    h = np.arange(a_top.shape[1])[None, :, None, None]
+    w = np.clip((h - top_h) / max(1.0, bottom_h - top_h), 0, 1)
+    field = sitk.GetImageFromArray(a_top * (1 - w) + a_bot * w, isVector=True)
+    field.CopyInformation(reference)
+    tx = sitk.DisplacementFieldTransform(field)
+    return _warp_labels(lab, tx, reference, spacing)
+
+
 def fit(target: np.ndarray, spacing: float = SPACING, atlas: dict | None = None, log=print) -> tuple[np.ndarray, dict]:
     """MOAKS region map for a standardized knee volume (same spacing as the atlas)."""
     import SimpleITK as sitk
@@ -211,27 +330,49 @@ def fit(target: np.ndarray, spacing: float = SPACING, atlas: dict | None = None,
     moving = _img(a_img, spacing)
     init = sitk.CenteredTransformInitializer(fixed, moving, sitk.AffineTransform(3),
                                              sitk.CenteredTransformInitializerFilter.MOMENTS)
-    glob, m0 = _register(fixed, moving, init, iters=300)
+    glob, m0 = _register(fixed, moving, init, iters=250, shrink=(4, 2))
+    glob = _as_affine(glob)
     log(f"  global fit: mutual information {m0:.3f}")
-    out = np.zeros(target.shape, np.uint8)
     info = {"global_metric": m0}
-    # soft tissue that follows nothing in particular
-    gl = _warp_labels(np.isin(a_reg, [R.SEG_INDEX[n] for n in GLOBAL_ONLY]) * a_reg, glob, fixed, spacing)
-    out[gl > 0] = gl[gl > 0]
-    for bone, (labels, classes) in BONES.items():
-        bone_mask = np.isin(a_lab, labels)
-        roi = ndimage.binary_dilation(bone_mask, iterations=int(round(10 / spacing)))
-        mm = sitk.GetImageFromArray(roi.astype(np.uint8))
-        mm.SetSpacing((spacing,) * 3)
+
+    def bone_mask(labels, mm):
+        roi = ndimage.binary_dilation(np.isin(a_lab, labels), iterations=int(round(mm / spacing)))
+        m = sitk.GetImageFromArray(roi.astype(np.uint8))
+        m.SetSpacing((spacing,) * 3)
+        return m
+
+    txs = {}
+    for bone in ("femur", "tibia"):
+        labels, _ = BONES[bone]
         try:
-            tx, m = _register(fixed, moving, _as_affine(glob), moving_mask=mm, iters=200, shrink=(2, 1))
-        except RuntimeError as e:  # too few samples in the mask: keep the global fit
+            tx, m = _register(fixed, moving, glob, moving_mask=bone_mask(labels, 10), iters=150, shrink=(4, 2))
+            tx = _as_affine(tx)
+        except RuntimeError as e:
             log(f"  {bone}: kept the global fit ({e.__class__.__name__})")
             tx, m = glob, m0
-        info[f"{bone}_metric"] = m
+        txs[bone], info[f"{bone}_metric"] = tx, m
         log(f"  {bone}: mutual information {m:.3f}")
+    pc = np.argwhere(np.isin(a_lab, BONES["patella"][0])).mean(0)  # (d, h, w) voxel
+    pc_mm = np.array([pc[2], pc[1], pc[0]]) * spacing  # physical (x, y, z)
+    txs["patella"] = _search_patella(fixed, moving, txs["femur"], bone_mask(BONES["patella"][0], 6), pc_mm, log)
+
+    out = np.zeros(target.shape, np.uint8)
+    warped = {}
+    for bone, (_, classes) in BONES.items():
         sel = np.isin(a_reg, [R.SEG_INDEX[n] for n in classes]) * a_reg
-        w = _warp_labels(sel, tx, fixed, spacing)
+        warped[bone] = _warp_labels(sel, txs[bone], fixed, spacing)
+    # tendon and fat pad: from the patella's transform at its lower pole to the tibia's at the tibial plateau
+    pat = np.argwhere(warped["patella"] > 0)
+    tib = np.argwhere(np.isin(warped["tibia"], [R.SEG_INDEX[n] for n in R.SEG_CLASSES if n.startswith("tibia_") and n.endswith("anterior")]))
+    soft = np.isin(a_reg, [R.SEG_INDEX[n] for n in GLOBAL_ONLY]) * a_reg
+    if len(pat) and len(tib):
+        top_h, bottom_h = pat[:, 1].mean(), tib[:, 1].min() + 15 / spacing
+        gl = _blend_warp(soft, txs["patella"], txs["tibia"], top_h, bottom_h, fixed, spacing)
+    else:
+        gl = _warp_labels(soft, glob, fixed, spacing)
+    out[gl > 0] = gl[gl > 0]
+    for bone in ("femur", "tibia", "patella"):
+        w = warped[bone]
         out[w > 0] = w[w > 0]
     return out, info
 
@@ -255,7 +396,7 @@ def guess_side(nifti: Path, atlas: dict | None = None) -> tuple[str, float]:
     moving = _img(atlas["image"], SPACING)
     scores = {}
     for side in ("L", "R"):
-        vol, _, _ = imaging.standardize(nifti, side, SPACING, ATLAS_SHAPE)
+        vol, _, _ = imaging.standardize(nifti, side, SPACING, TARGET_SHAPE)
         fixed = _img(vol, SPACING)
         init = sitk.CenteredTransformInitializer(fixed, moving, sitk.AffineTransform(3),
                                                  sitk.CenteredTransformInitializerFilter.MOMENTS)

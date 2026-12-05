@@ -180,7 +180,7 @@ def cmd_regions(a):
         _log(f"  looks like a {'right' if side == 'R' else 'left'} knee"
              + ("" if margin > 0.15 else " (not certain: if the regions look mirrored, rerun with --side R or --side L)"))
     side = imaging.side_code(side)
-    vol, _, _ = imaging.standardize(nifti, side, atlas.SPACING, atlas.ATLAS_SHAPE)
+    vol, _, _ = imaging.standardize(nifti, side, atlas.SPACING, atlas.TARGET_SHAPE)
     _log("Fitting the atlas knee onto this knee (about 1–2 minutes)…")
     reg, _ = atlas.fit(vol, log=_log)
     info["knee_side"] = "Right" if side == "R" else "Left"
