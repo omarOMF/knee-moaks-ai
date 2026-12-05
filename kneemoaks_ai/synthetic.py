@@ -270,7 +270,9 @@ class Phantom:
             c = self.ell(0.45, 0.50, 0.92, 0.12, 0.06, 0.04)
             img[c] = 1.0
         g["popliteal_cyst_presence"] = {"grade": cyst}
-        g["pes_anserine_bursitis_presence"] = {"grade": int(rng.random() < 0.25)}
+        # the control: its own random stream, so nothing drawn above can predict it
+        control = np.random.default_rng([int(rng.integers(2**31)), 7919])
+        g["pes_anserine_bursitis_presence"] = {"grade": int(control.random() < 0.25)}
         g["ganglion_cyst_presence"] = {"grade": 0}
 
 
