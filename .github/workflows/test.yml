@@ -1,0 +1,47 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install (CPU PyTorch)
+        run: |
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[test]"
+      - name: Tests, including the end-to-end run on synthetic knees
+        run: pytest -q
+
+  demo:
+    # The full synthetic demo; download report.html from the run's artifacts.
+    if: github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install (CPU PyTorch)
+        run: |
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -e .
+      - name: Synthetic demo
+        run: kneemoaks-ai demo --out demo
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-demo-report
+          path: |
+            demo/report/
+            demo/run/eval_test/summary.md
+            demo/run/eval_test/roc_by_category.png
+            demo/run/history.json

@@ -1,0 +1,15 @@
+# 12-16 GB GPU, or a first quick run: coarser grid, lighter backbone.
+spacing_mm: 0.8
+shape: [144, 160, 160]
+backbone: resnet18
+pretrained: true
+slice_stride: 3
+width: 96
+embed: 160
+epochs: 30
+batch_size: 2
+lr: 0.0003
+backbone_lr: 0.0001
+workers: 4
+amp: true
+min_abnormal: 10

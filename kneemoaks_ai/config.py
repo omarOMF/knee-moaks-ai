@@ -1,0 +1,57 @@
+"""Settings, read from a YAML file. Every field has a default suited to one modern GPU."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+
+import yaml
+
+
+@dataclass
+class Config:
+    # standardized volume
+    spacing_mm: float = 0.7
+    shape: list[int] = field(default_factory=lambda: [160, 192, 192])  # slices (medial->lateral), SI, AP
+    # labels
+    min_abnormal: int = 10  # targets with fewer abnormal training labels are not modeled
+    # model
+    backbone: str = "resnet34"
+    pretrained: bool = True
+    slice_stride: int = 2  # one 3-slice window every N slices
+    width: int = 128  # feature channels after the backbone
+    embed: int = 192  # per-voxel embedding used for pooling
+    # training
+    epochs: int = 30
+    batch_size: int = 2
+    lr: float = 3e-4
+    backbone_lr: float = 1e-4
+    weight_decay: float = 1e-4
+    warmup_epochs: float = 1.0
+    seg_weight: float = 0.5
+    teacher_regions: float = 0.5  # chance of pooling over the true regions instead of predicted ones
+    label_smoothing: float = 0.05
+    workers: int = 6
+    amp: bool = True
+    seed: int = 7
+    grad_clip: float = 2.0
+    patience: int = 8  # stop after this many epochs without validation improvement
+    # augmentation
+    shift_vox: int = 10
+    gamma_range: list[float] = field(default_factory=lambda: [0.8, 1.25])
+
+    @staticmethod
+    def load(path: str | Path | None) -> "Config":
+        cfg = Config()
+        if path:
+            data = yaml.safe_load(Path(path).read_text()) or {}
+            known = {f.name for f in fields(Config)}
+            unknown = set(data) - known
+            if unknown:
+                raise ValueError(f"unknown settings in {path}: {sorted(unknown)}")
+            for k, v in data.items():
+                setattr(cfg, k, v)
+        return cfg
+
+    def to_dict(self) -> dict:
+        return asdict(self)

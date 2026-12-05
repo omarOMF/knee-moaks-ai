@@ -1,0 +1,18 @@
+# Synthetic demo: small volumes and a small network trained from scratch, so it runs on a laptop CPU.
+spacing_mm: 1.4
+shape: [48, 96, 96]
+backbone: resnet18
+pretrained: false
+width: 64
+embed: 96
+slice_stride: 2
+epochs: 30
+batch_size: 2
+lr: 0.001
+backbone_lr: 0.001
+warmup_epochs: 1
+workers: 0
+amp: false
+min_abnormal: 6
+shift_vox: 3
+patience: 30

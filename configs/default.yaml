@@ -1,0 +1,15 @@
+# One modern NVIDIA GPU (24 GB or more). OAI DESS at 0.7 mm, 160 x 192 x 192.
+spacing_mm: 0.7
+shape: [160, 192, 192]
+backbone: resnet34
+pretrained: true
+slice_stride: 2
+width: 128
+embed: 192
+epochs: 30
+batch_size: 2
+lr: 0.0003
+backbone_lr: 0.0001
+workers: 6
+amp: true
+min_abnormal: 10

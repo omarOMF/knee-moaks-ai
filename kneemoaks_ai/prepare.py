@@ -1,0 +1,191 @@
+"""Build the training cache: one standardized volume + region mask + targets per scan."""
+
+from __future__ import annotations
+
+import json
+import traceback
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from . import imaging, labels, regions
+from .config import Config
+
+
+@dataclass
+class Sources:
+    reasonknee: Path  # the 3DReasonKnee "data" folder
+    oai_images: Path | None  # OAI image packages (DICOM)
+    nifti: Path | None  # already-converted NIfTI images, laid out like 3DReasonKnee's data/images
+    masks: Path | None  # unzipped 3DReasonKnee masks
+
+
+def split_files(reasonknee: Path) -> dict[str, Path]:
+    d = Path(reasonknee) / "split_files"
+    out = {s: d / f"{s}_split.csv" for s in ("train", "val", "test")}
+    missing = [str(p) for p in out.values() if not p.exists()]
+    if missing:
+        raise FileNotFoundError("3DReasonKnee split files not found: " + ", ".join(missing))
+    return out
+
+
+def label_files(reasonknee: Path) -> dict[str, Path]:
+    d = Path(reasonknee) / "generate_data"
+    out = {}
+    for s in ("train", "val", "test"):
+        for ext in (".json", ".jsonl", ".parquet"):
+            p = d / f"{s}{ext}"
+            if p.exists():
+                out[s] = p
+                break
+    if not out:
+        raise FileNotFoundError(f"no question files in {d} (expected train.json, val.json, test.json)")
+    return out
+
+
+def find_masks_dir(src: Sources) -> Path | None:
+    if src.masks and Path(src.masks).exists():
+        return Path(src.masks)
+    for cand in (Path(src.reasonknee) / "masks", Path(src.reasonknee).parent / "masks"):
+        if cand.exists():
+            return cand
+    return None
+
+
+def studies_table(src: Sources) -> pd.DataFrame:
+    rows = []
+    for split, f in split_files(src.reasonknee).items():
+        df = pd.read_csv(f, dtype=str)
+        df["split"] = split
+        rows.append(df)
+    df = pd.concat(rows, ignore_index=True)
+    df["study_id"] = [labels.study_id_from_split_row(r) for r in df.to_dict("records")]
+    df["participant"] = df["patient_id"].astype(str)
+    return df.drop_duplicates("study_id")
+
+
+def _stem(row: dict) -> str:
+    return f"{row['study_folder']}_{row['series_folder']}_{row['knee_side']}"
+
+
+def _nifti_path(row: dict, src: Sources) -> Path | None:
+    if not src.nifti:
+        return None
+    for ext in (".nii.gz", ".nii"):
+        p = Path(src.nifti) / str(row["patient_id"]) / str(row["time"]) / f"{_stem(row)}{ext}"
+        if p.exists():
+            return p
+    return None
+
+
+def _index_files(folder: Path | None, suffixes=(".nii.gz", ".nii")) -> dict[str, Path]:
+    out: dict[str, Path] = {}
+    if folder is None:
+        return out
+    for p in Path(folder).rglob("*"):
+        if p.is_file() and p.name.endswith(suffixes):
+            out.setdefault(p.name, p)
+    return out
+
+
+def _mask_path(row: dict, masks: dict[str, Path]) -> Path | None:
+    lf = str(row.get("label_filepath", "") or "")
+    if not lf or lf == "nan":
+        return None
+    return masks.get(Path(lf).name)
+
+
+def _prepare_one(args) -> dict:
+    row, nifti, series, mask, cfg, out_dir = args
+    sid = row["study_id"]
+    out = out_dir / "cache" / (sid.replace("/", "__") + ".npz")
+    try:
+        if out.exists():
+            return {"study_id": sid, "status": "cached", "file": str(out)}
+        image = nifti
+        if image is None and series is not None:
+            dest = out_dir / "nifti" / str(row["patient_id"]) / str(row["time"]) / f"{_stem(row)}.nii.gz"
+            image = imaging.dicom_to_nifti(series, dest)
+        if image is None:
+            return {"study_id": sid, "status": "image not found"}
+        side = imaging.side_code(row["knee_side"])
+        vol, seg, geo = imaging.standardize(
+            image, side, cfg.spacing_mm, tuple(cfg.shape), mask_file=mask, lut=regions.mask_lut()
+        )
+        out.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            out,
+            image=vol,
+            seg=seg if seg is not None else np.zeros(0, np.uint8),
+            geometry=json.dumps(geo.to_dict()),
+        )
+        return {"study_id": sid, "status": "ok" if seg is not None else "ok (no mask)", "file": str(out)}
+    except Exception as e:  # noqa: BLE001 - report and carry on with the other scans
+        return {"study_id": sid, "status": f"error: {e}", "trace": traceback.format_exc(limit=3)}
+
+
+def prepare(src: Sources, cfg: Config, out_dir: Path, workers: int = 4, limit: int | None = None,
+            splits: tuple[str, ...] = ("train", "val", "test"), log=print) -> pd.DataFrame:
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    log("Reading MOAKS grades from 3DReasonKnee question files…")
+    df_targets, stats = labels.read_targets(label_files(src.reasonknee))
+    vocab = labels.build_vocabulary(df_targets, min_abnormal=cfg.min_abnormal)
+    (out_dir / "targets.json").write_text(json.dumps([t.to_dict() for t in vocab], indent=1))
+    df_targets.to_csv(out_dir / "targets_long.csv", index=False)
+    (out_dir / "labels_summary.txt").write_text(labels.summarize(stats, vocab, df_targets))
+    log(f"  {df_targets.study_id.nunique()} scans with grades, {len(vocab)} targets "
+        f"({sum(t.modeled for t in vocab)} modeled)")
+
+    studies = studies_table(src)
+    studies = studies[studies.split.isin(splits)]
+    studies = studies[studies.study_id.isin(set(df_targets.study_id))]
+    if limit:
+        studies = studies.groupby("split", group_keys=False).apply(lambda g: g.head(limit))
+    log(f"  {len(studies)} scans to prepare")
+
+    series_index = None
+    if src.oai_images:
+        log(f"Indexing OAI series under {src.oai_images}…")
+        series_index = imaging.index_series_folders(Path(src.oai_images))
+        log(f"  {len(series_index)} series folders found")
+    masks_dir = find_masks_dir(src)
+    log(f"Masks: {masks_dir or 'not found (regions will be learned without them for those scans)'}")
+
+    masks = _index_files(masks_dir)
+    if masks_dir is not None:
+        log(f"  {len(masks)} mask files")
+    jobs = []
+    for r in studies.to_dict("records"):
+        key = (str(r["patient_id"]), str(r["study_folder"]), str(r["series_folder"]))
+        series = series_index.get(key) if series_index else None
+        jobs.append((r, _nifti_path(r, src), series, _mask_path(r, masks), cfg, out_dir))
+    results = []
+    if workers <= 1:
+        for i, j in enumerate(jobs, 1):
+            results.append(_prepare_one(j))
+            if i % 25 == 0 or i == len(jobs):
+                log(f"  {i}/{len(jobs)}")
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_prepare_one, j) for j in jobs]
+            for i, f in enumerate(as_completed(futs), 1):
+                results.append(f.result())
+                if i % 25 == 0 or i == len(jobs):
+                    log(f"  {i}/{len(jobs)}")
+
+    res = pd.DataFrame(results)
+    manifest = studies.merge(res, on="study_id", how="left")
+    manifest.to_csv(out_dir / "manifest.csv", index=False)
+    counts = manifest.status.fillna("not attempted").str.split(":").str[0].value_counts()
+    log("Prepared: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
+    errs = manifest[manifest.status.fillna("").str.startswith("error")]
+    if len(errs):
+        log("First errors:")
+        for r in errs.head(5).to_dict("records"):
+            log(f"  {r['study_id']}: {r['status']}")
+    return manifest
