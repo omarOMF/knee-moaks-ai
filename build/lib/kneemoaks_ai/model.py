@@ -1,0 +1,209 @@
+"""KneeMoaksNet: segment the knee's MOAKS regions, then grade each item inside its region.
+
+Architecture
+------------
+* 2.5D encoder: every ``slice_stride``-th sagittal slice is read with its two neighbours as a
+  3-channel image by an ImageNet CNN (timm). Features at stride 8 and 16 are fused (FPN-style)
+  and the slice maps stacked into a feature volume; a small 3-D block mixes neighbouring slices.
+* The volume is brought back to stride 4 with the encoder's stride-4 features, so a cell is 4
+  voxels (2.8 mm at 0.7 mm): fine enough to tell a subchondral lesion from the cartilage above it.
+* Segmentation head (stride 4): the region classes in :data:`regions.SEG_CLASSES`, trained on
+  3DReasonKnee's masks; at prediction it tells each MOAKS item where to look.
+* Region-restricted attention pooling: every MOAKS target has a learned query; it attends over
+  the cells of its region (dilated by two cells in-plane) and the attended embedding is
+  classified into the target's grades. The attention map is the heat map shown in the report: it is exactly the
+  weighting the prediction was computed from.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from . import regions
+from .config import Config
+from .labels import Target
+
+
+def _encoder(name: str, pretrained: bool):
+    import timm
+
+    probe = timm.create_model(name, pretrained=False, features_only=True)
+    red = probe.feature_info.reduction()
+    try:
+        idx = (red.index(4), red.index(8), red.index(16))
+    except ValueError as e:
+        raise ValueError(f"backbone {name} has no stride-4, 8 and 16 features: {red}") from e
+    enc = timm.create_model(name, pretrained=pretrained, features_only=True, out_indices=idx)
+    return enc, enc.feature_info.channels()
+
+
+class KneeMoaksNet(nn.Module):
+    def __init__(self, cfg: Config, targets: list[Target]):
+        super().__init__()
+        self.cfg = cfg
+        self.targets = [t for t in targets if t.modeled]
+        if not self.targets:
+            raise ValueError("no targets to model")
+        self.stride = cfg.slice_stride
+        C, E = cfg.width, cfg.embed
+        self.encoder, (c4, c8, c16) = _encoder(cfg.backbone, cfg.pretrained)
+        self.lat4 = nn.Conv2d(c4, C // 2, 1)
+        self.lat8 = nn.Conv2d(c8, C, 1)
+        self.lat16 = nn.Conv2d(c16, C, 1)
+        self.mix = nn.Sequential(
+            nn.Conv3d(C, C, (3, 1, 1), padding=(1, 0, 0)),
+            nn.GroupNorm(8, C),
+            nn.GELU(),
+            nn.Conv3d(C, C, 3, padding=1),
+            nn.GroupNorm(8, C),
+            nn.GELU(),
+        )
+        n_seg = len(regions.SEG_CLASSES)
+        # segmentation at stride 4, for sharp region boundaries
+        self.seg_up = nn.Sequential(nn.Conv2d(C + C // 2, C // 2, 3, padding=1), nn.GroupNorm(8, C // 2), nn.GELU())
+        self.seg_head = nn.Conv2d(C // 2, n_seg, 1)
+        self.proj = nn.Sequential(nn.Conv3d(C // 2, E, 1), nn.GELU(), nn.Conv3d(E, E, 1))
+
+        # regions each target pools over
+        groups: list[tuple[str, ...]] = []
+        for t in self.targets:
+            if t.roi not in groups:
+                groups.append(t.roi)
+        gc = torch.zeros(len(groups), n_seg)
+        for g, roi in enumerate(groups):
+            if roi == (regions.GLOBAL,):
+                gc[g] = 1.0
+            elif roi == (regions.KNEE,):
+                gc[g, 1:] = 1.0
+            else:
+                for name in roi:
+                    gc[g, regions.SEG_INDEX[name]] = 1.0
+        self.groups = groups
+        self.register_buffer("group_classes", gc, persistent=False)
+        self.register_buffer(
+            "target_group", torch.tensor([groups.index(t.roi) for t in self.targets]), persistent=False
+        )
+
+        T = len(self.targets)
+        K = max(t.n_classes for t in self.targets)
+        valid = torch.zeros(T, K, dtype=torch.bool)
+        for i, t in enumerate(self.targets):
+            valid[i, : t.n_classes] = True
+        self.register_buffer("valid", valid, persistent=False)
+        self.query = nn.Parameter(torch.randn(T, E) * 0.02)
+        self.W = nn.Parameter(torch.randn(T, K, E) * (1.0 / math.sqrt(E)))
+        # strongest response in the region: lets a small lesion count before attention has learned to find it
+        self.M = nn.Parameter(torch.randn(T, K, E) * (0.5 / math.sqrt(E)))
+        self.G = nn.Parameter(torch.zeros(T, K, E))
+        # start each target at its training prevalence
+        b = torch.zeros(T, K)
+        for i, t in enumerate(self.targets):
+            counts = torch.tensor(t.counts, dtype=torch.float) + 1.0
+            b[i, : t.n_classes] = torch.log(counts / counts.sum())
+        self.b = nn.Parameter(b)
+
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _region_max(E: torch.Tensor, gm: torch.Tensor) -> torch.Tensor:
+        """Per region group, the channel-wise maximum of the embedding over the region's cells: (B, G, Emb)."""
+        out = []
+        for g in range(gm.shape[1]):
+            w = gm[:, g : g + 1]  # B, 1, N
+            out.append((E + torch.log(w.clamp_min(1e-4)) * 10.0).amax(-1))
+        return torch.stack(out, 1)
+
+    def feature_shape(self, D: int, H: int, W: int) -> tuple[int, int, int]:
+        return (math.ceil(D / self.stride), H // 8, W // 8)
+
+    def _features(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fine features (B, C/2, D', H/4, W/4) and segmentation logits (B, n_seg, D', H/4, W/4)."""
+        B, D, H, W = x.shape
+        x = x.float() / 255.0
+        x = (x - 0.45) / 0.25
+        centres = torch.arange(0, D, self.stride, device=x.device)
+        idx = torch.stack([centres - 1, centres, centres + 1], 1).clamp(0, D - 1)
+        xs = x[:, idx]  # B, D', 3, H, W
+        Dp = xs.shape[1]
+        f4, f8, f16 = self.encoder(xs.flatten(0, 1))
+        f = self.lat8(f8) + F.interpolate(self.lat16(f16), size=f8.shape[-2:], mode="bilinear", align_corners=False)
+        h, w = f.shape[-2:]
+        f = f.view(B, Dp, -1, h, w).permute(0, 2, 1, 3, 4).contiguous()
+        f = f + self.mix(f)
+        fm = f.permute(0, 2, 1, 3, 4).flatten(0, 1)
+        s4 = torch.cat([F.interpolate(fm, size=f4.shape[-2:], mode="bilinear", align_corners=False), self.lat4(f4)], 1)
+        u = self.seg_up(s4)
+        seg = self.seg_head(u)
+        seg = seg.view(B, Dp, -1, *seg.shape[-2:]).permute(0, 2, 1, 3, 4)
+        u = u.view(B, Dp, -1, *u.shape[-2:]).permute(0, 2, 1, 3, 4)
+        return u, seg
+
+    def forward(self, x: torch.Tensor, regions_onehot: torch.Tensor | None = None, return_maps: bool = False):
+        """x: (B, D, H, W) uint8. regions_onehot: (B, n_seg, D', H/4, W/4) true regions to pool over."""
+        f, seg_logits = self._features(x)
+        probs = seg_logits.float().softmax(1)
+        rp = regions_onehot if regions_onehot is not None else probs.detach()
+
+        gm = torch.einsum("gc,bcdhw->bgdhw", self.group_classes, rp)
+        gm = F.max_pool3d(gm, kernel_size=(3, 5, 5), stride=1, padding=(1, 2, 2))  # take in the region's rim
+        B = f.shape[0]
+        gm = gm.flatten(2)  # B, G, N
+        fg = (1.0 - rp[:, 0]).flatten(1).unsqueeze(1)  # B, 1, N
+        fg = torch.where(fg.sum(-1, keepdim=True) < 1.0, torch.ones_like(fg), fg)
+        gm = torch.where(gm.sum(-1, keepdim=True) < 1.0, fg.expand_as(gm), gm)  # empty region: whole knee
+
+        e = self.proj(f).float()
+        Dp, h, w = e.shape[-3:]
+        E = e.flatten(2)  # B, Emb, N
+        roi = gm[:, self.target_group]  # B, T, N
+        att_logits = torch.einsum("te,ben->btn", self.query, E) / math.sqrt(E.shape[1])
+        att = (att_logits + torch.log(roi.clamp_min(1e-4))).softmax(-1)
+        pooled = torch.einsum("btn,ben->bte", att, E)
+        peak = self._region_max(E, gm)[:, self.target_group]  # B, T, Emb
+        glob = (E * fg).sum(-1) / fg.sum(-1).clamp_min(1.0)
+        logits = (
+            torch.einsum("tke,bte->btk", self.W, pooled)
+            + torch.einsum("tke,bte->btk", self.M, peak)
+            + torch.einsum("tke,be->btk", self.G, glob)
+            + self.b
+        )
+        logits = logits.masked_fill(~self.valid, -1e4)
+        out = {"logits": logits, "seg_logits": seg_logits}
+        if return_maps:
+            out["attention"] = att.view(B, -1, Dp, h, w)
+            out["seg_probs"] = probs
+        return out
+
+
+# ---------------------------------------------------------------- checkpoints
+
+
+def save_checkpoint(path: Path, model: KneeMoaksNet, cfg: Config, targets: list[Target], extra: dict | None = None):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "config": cfg.to_dict(),
+            "targets": [t.to_dict() for t in targets],
+            "extra": extra or {},
+            "format": 1,
+        },
+        path,
+    )
+
+
+def load_checkpoint(path: Path, device="cpu") -> tuple[KneeMoaksNet, Config, list[Target], dict]:
+    ck = torch.load(str(path), map_location=device, weights_only=False)
+    cfg = Config(**ck["config"])
+    cfg.pretrained = False  # the weights come from the checkpoint
+    targets = [Target.from_dict(d) for d in ck["targets"]]
+    model = KneeMoaksNet(cfg, targets)
+    model.load_state_dict(ck["state_dict"])
+    model.to(device).eval()
+    return model, cfg, targets, ck.get("extra", {})

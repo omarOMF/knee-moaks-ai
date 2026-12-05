@@ -1,5 +1,7 @@
 # Knee MOAKS AI
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/omarOMF/knee-moaks-ai/blob/main/notebooks/knee_moaks_ai_colab.ipynb)
+
 Automated MOAKS scoring of knee MRI. Give it a knee scan and it returns every MOAKS item it was trained on. Each item comes with:
 
 - a grade,
@@ -33,6 +35,17 @@ OAI sagittal 3D DESS ──► standardize ──► 2.5D CNN ──► feature 
   
   Both are vision-language models.
 * **Fits the reading workflow.** `knee_moaks_long.csv` uses the Weasis plugin's columns and item ids, with reader `AI`. Suggested grades can be compared with, or loaded alongside, a human read.
+
+## Try it in Google Colab
+
+Click **Open in Colab** above, then run the cells from top to bottom. The notebook installs everything, shows a real knee with its MOAKS subregions, and fits those subregions onto your own knee from an uploaded DICOM zip. Upload only de-identified research scans that you're allowed to process in the cloud.
+
+On your own computer, the same step is:
+
+```bash
+pip install git+https://github.com/omarOMF/knee-moaks-ai
+kneemoaks-ai regions --input my_knee_study.zip --out my-knee --open
+```
 
 ## Quick look, no data needed
 

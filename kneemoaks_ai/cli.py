@@ -6,6 +6,8 @@
   kneemoaks-ai evaluate  --work WORK --checkpoint RUN/best.pt     held-out agreement with the readers
   kneemoaks-ai predict   --checkpoint RUN/best.pt --input SCAN --out DIR   score one knee, write the report
   kneemoaks-ai show      --work WORK --study ID --out DIR    a scan with its reference MOAKS read (no model)
+  kneemoaks-ai regions   --input DICOM --out DIR            MOAKS subregions fitted onto any knee (no model)
+  kneemoaks-ai series    --input DICOM                      list the series in a DICOM folder or zip
   kneemoaks-ai demo      [--out DIR]                        the whole pipeline on synthetic knees
 """
 
@@ -107,6 +109,73 @@ def cmd_show(a):
         webbrowser.open(f.resolve().as_uri())
 
 
+def _unzip(path: Path) -> Path:
+    import tempfile
+    import zipfile
+
+    if path.is_file() and path.suffix.lower() == ".zip":
+        d = Path(tempfile.mkdtemp(prefix="kneemoaks_dicom_"))
+        with zipfile.ZipFile(path) as z:
+            z.extractall(d)
+        return d
+    return path
+
+
+def cmd_series(a):
+    from .imaging import best_series, list_series
+
+    root = _unzip(Path(a.input))
+    ss = list_series(root)
+    best = best_series(ss)
+    for s in ss:
+        mark = "→" if s is best else " "
+        _log(f"{mark} {s['description'] or '(no description)':<34} {s['plane']:<9} {s['slices']:>4} slices  "
+             f"{s['thickness']:.1f} mm  side {s['side'] or '?'}   {s['path']}")
+    if not ss:
+        _log("No DICOM series found.")
+
+
+def cmd_regions(a):
+    from . import atlas, imaging
+    from .predict import _study_info
+    from .report import write_regions_report
+
+    root = _unzip(Path(a.input))
+    if root.is_file() and root.name.endswith((".nii", ".nii.gz")):
+        nifti, info = root, {"source": str(root)}
+        side = a.side
+    else:
+        ss = imaging.list_series(root)
+        if a.series:
+            ss = [s for s in ss if a.series.lower() in (s["description"] + str(s["path"])).lower()]
+        s = imaging.best_series(ss)
+        if s is None:
+            sys.exit(f"No DICOM series found in {a.input}")
+        _log(f"Series: {s['description'] or s['path'].name} ({s['plane']}, {s['slices']} slices, {s['thickness']:.1f} mm)")
+        side = a.side or s["side"]
+        info = _study_info(s["header"], s["path"])
+        import tempfile
+
+        nifti = imaging.dicom_to_nifti(s["path"], Path(tempfile.mkdtemp(prefix="kneemoaks_")) / "volume.nii.gz")
+    if side is None:
+        sys.exit("Couldn't tell which knee this is from the DICOM header: add --side R or --side L")
+    side = imaging.side_code(side)
+    vol, _, _ = imaging.standardize(nifti, side, atlas.SPACING, atlas.ATLAS_SHAPE)
+    _log("Fitting the atlas knee onto this knee (about 1–2 minutes)…")
+    reg, _ = atlas.fit(vol, log=_log)
+    info["knee_side"] = "Right" if side == "R" else "Left"
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    f = write_regions_report(
+        vol, reg, out / "regions.html", info, atlas.SPACING,
+        note="MOAKS subregions fitted onto this knee from a labelled real knee (SPL Knee Atlas) by image registration. "
+             "An approximation for display, not a measurement; no grades (those need the trained model).",
+    )
+    _log(f"Report: {f}")
+    if a.open:
+        webbrowser.open(f.resolve().as_uri())
+
+
 def cmd_demo(a):
     from .evaluate import evaluate
     from .predict import predict, write_outputs
@@ -195,6 +264,18 @@ def main(argv=None):
     s.add_argument("--out", required=True)
     s.add_argument("--open", action="store_true")
     s.set_defaults(fn=cmd_show)
+
+    s = sub.add_parser("regions", help="MOAKS subregions fitted onto any knee from the atlas (no model)")
+    s.add_argument("--input", required=True, help="DICOM folder, a .zip of one, or a NIfTI file")
+    s.add_argument("--out", required=True)
+    s.add_argument("--side", help="R or L, if the DICOM header doesn't say")
+    s.add_argument("--series", help="pick the series whose description contains this text")
+    s.add_argument("--open", action="store_true")
+    s.set_defaults(fn=cmd_regions)
+
+    s = sub.add_parser("series", help="list the series in a DICOM folder or zip")
+    s.add_argument("--input", required=True)
+    s.set_defaults(fn=cmd_series)
 
     s = sub.add_parser("demo", help="run everything on synthetic knees")
     s.add_argument("--out", default="kneemoaks-demo")

@@ -85,6 +85,55 @@ def side_from_header(ds) -> str | None:
     return None
 
 
+def plane_of(ds) -> str:
+    """'sagittal', 'coronal' or 'axial' from ImageOrientationPatient."""
+    try:
+        o = np.array([float(v) for v in ds.ImageOrientationPatient])
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    n = np.abs(np.cross(o[:3], o[3:]))
+    return ("sagittal", "coronal", "axial")[int(np.argmax(n))]
+
+
+def list_series(root: Path) -> list[dict]:
+    """Every DICOM series under a folder, with its description, plane, slice count and slice thickness."""
+    out = []
+    for dirpath, _, filenames in os.walk(root):
+        if not filenames:
+            continue
+        ds = read_header(Path(dirpath))
+        if ds is None or not hasattr(ds, "ImageOrientationPatient"):
+            continue
+        n = len(dicom_files(Path(dirpath)))
+        out.append({
+            "path": Path(dirpath),
+            "description": str(getattr(ds, "SeriesDescription", "") or ""),
+            "plane": plane_of(ds),
+            "slices": n,
+            "thickness": float(getattr(ds, "SliceThickness", 0) or 0),
+            "side": side_from_header(ds),
+            "header": ds,
+        })
+    return out
+
+
+def best_series(series: list[dict]) -> dict | None:
+    """For the viewer: a 3D DESS if there is one, else the sagittal series with the thinnest slices."""
+    if not series:
+        return None
+
+    def score(s):
+        d = s["description"].upper()
+        return (
+            0 if "DESS" in d else 1,
+            0 if s["plane"] == "sagittal" else 1,
+            s["thickness"] or 99,
+            -s["slices"],
+        )
+
+    return sorted(series, key=score)[0]
+
+
 def find_series(study_dir: Path, prefer: tuple[str, ...] = ("DESS",)) -> list[tuple[Path, object]]:
     """Series folders under a study folder whose description matches, sagittal first."""
     found = []
