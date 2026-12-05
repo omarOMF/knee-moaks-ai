@@ -45,6 +45,16 @@ The demo makes 60 synthetic knees in the exact OAI and 3DReasonKnee file formats
 
 The synthetic knees are geometric phantoms. Their only purpose is to prove that the machinery works.
 
+## See it on a real knee, no data needed
+
+```bash
+git clone --depth 1 https://github.com/mhalle/spl-knee-atlas
+pip install pynrrd
+python examples/real_knee_regions.py spl-knee-atlas out/
+```
+
+This draws the MOAKS subregions on a real knee MRI from Harvard's SPL Knee Atlas, using the atlas's expert anatomy labels. It opens in the same interactive report. These are the regions the model learns to find before it grades.
+
 ## Training on OAI
 
 You need:

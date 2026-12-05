@@ -90,6 +90,72 @@ def payload(pred, eval_summary: dict | None = None, note: str = "") -> dict:
     }
 
 
+SCORED_HERE = {
+    "femur": "Cartilage area and full-thickness loss · BML size, number and % · osteophytes at the margins",
+    "patella": "Cartilage area and full-thickness loss · BML size, number and % · osteophytes",
+    "tibia": "Cartilage area and full-thickness loss · BML size, number and % · osteophytes at the margins",
+    "tibia_subspinous": "BML size, number and %",
+    "meniscus": "Morphology by horn (signal, tears, maceration) · extrusion",
+    "acl": "Complete tear · BML or cyst at the attachments · reconstruction",
+    "pcl": "Complete tear · BML or cyst at the attachments",
+    "patellar_tendon": "Signal abnormality",
+    "tibia_cartilage": "Read as part of the tibial subregions",
+    "hoffa": "Hoffa-synovitis (0–3)",
+    "effusion": "Effusion-synovitis (0–3)",
+}
+SEG_SUB = {"medial_trochlea_femur": "MFa", "lateral_trochlea_femur": "LFa", "medial_central_femur": "MFc",
+           "lateral_central_femur": "LFc", "medial_posterior_femur": "MFp", "lateral_posterior_femur": "LFp",
+           "patella_medial": "PM", "patella_lateral": "PL", "tibia_medial_anterior": "MTa", "tibia_medial_central": "MTc",
+           "tibia_medial_posterior": "MTp", "tibia_lateral_anterior": "LTa", "tibia_lateral_central": "LTc",
+           "tibia_lateral_posterior": "LTp", "tibia_subspinous": "TSS"}
+
+
+def regions_payload(volume: np.ndarray, seg: np.ndarray, study: dict, spacing: float, note: str = "",
+                    stride: int = 2, cell: int = 4) -> dict:
+    """A regions-only report: the MOAKS regions on a scan, no grades."""
+    D, H, W = volume.shape
+    coarse = seg[::stride, cell // 2 :: cell, cell // 2 :: cell]
+    present = [i for i in range(1, len(regions.SEG_CLASSES)) if (seg == i).any()]
+    att = np.zeros((len(present), *coarse.shape), np.uint8)
+    targets = []
+    for j, i in enumerate(present):
+        name = regions.SEG_CLASSES[i]
+        label, color = regions.SEG_DISPLAY[name]
+        att[j] = (coarse == i).astype(np.uint8) * 255
+        idx = np.argwhere(seg == i)
+        c = idx.mean(0)
+        peak = idx[np.argmin(((idx - c) ** 2).sum(1))]
+        sub = SEG_SUB.get(name)
+        key = ("tibia_subspinous" if name == "tibia_subspinous" else "femur" if name.endswith("femur") else
+               "patella" if name.startswith("patella_") else "tibia" if name.startswith("tibia_") and name != "tibia_cartilage"
+               else "meniscus" if "meniscus" in name else name)
+        if sub:
+            structure = next(k for k, _, subs, _ in regions.STRUCTURES if sub in subs)
+        elif "meniscus" in name:
+            structure = "TIB-M" if name.startswith("medial") else "TIB-L"
+        else:
+            structure = "WHOLE"
+        targets.append({"name": name, "label": label + (f" ({sub})" if sub else ""), "category": "Region",
+                        "structure": structure, "n": 2, "grade": 1, "p": 1.0, "probs": [0, 1], "flag": False,
+                        "peak": [int(v) for v in peak], "sub": sub, "ost": None, "kind": "region", "color": color,
+                        "scored": SCORED_HERE.get(key, "")})
+    seg_classes = [{"name": n, "label": regions.SEG_DISPLAY.get(n, ("Background", "#000"))[0],
+                    "color": regions.SEG_DISPLAY.get(n, ("", "#000000"))[1]} for n in regions.SEG_CLASSES]
+    return {"dims": [D, H, W], "coarse": list(coarse.shape), "stride": stride, "cell": cell, "spacing": spacing,
+            "volume": _pack(volume.astype(np.uint8)), "regions": _pack(seg.astype(np.uint8)), "attention": _pack(att),
+            "segClasses": seg_classes, "targets": targets,
+            "structures": [{"key": k, "name": STRUCTURE_NAME[k]} for k in STRUCTURE_ORDER],
+            "study": study, "model": {}, "eval": None, "note": note, "mode": "regions",
+            "created": datetime.now().strftime("%d %b %Y, %H:%M")}
+
+
+def write_regions_report(volume, seg, out: Path, study: dict, spacing: float, note: str = "") -> Path:
+    data = json.dumps(regions_payload(volume, seg, study, spacing, note), separators=(",", ":"))
+    out = Path(out)
+    out.write_text(TEMPLATE.replace("/*__DATA__*/null", data), encoding="utf-8")
+    return out
+
+
 def write_report(pred, out: Path, eval_summary: dict | None = None, note: str = "") -> Path:
     data = json.dumps(payload(pred, eval_summary, note), separators=(",", ":"))
     html = TEMPLATE.replace("/*__DATA__*/null", data)
@@ -219,7 +285,7 @@ footer{color:var(--muted);font-size:12px;padding:0 28px 30px;max-width:1100px}
       <div class="legend" id="legend"></div>
       <div class="selected" id="selected"><span class="sub">Pick a finding to see where the model looked.</span></div>
     </div>
-    <div class="card" style="margin-top:20px">
+    <div class="card" style="margin-top:20px" id="keyscard">
       <h2 id="keyshead">Most likely findings</h2>
       <div class="keys" id="keys"></div>
     </div>
@@ -254,12 +320,14 @@ const el = (tag, attrs={}, kids=[]) => { const e = document.createElement(tag);
   for (const k of kids) e.appendChild(k); return e; };
 function hex(c){ const n=parseInt(c.slice(1),16); return [(n>>16)&255,(n>>8)&255,n&255]; }
 function valueText(t){
+  if (t.kind==="region") return "";
   const g=t.grade;
   if (t.kind==="binary") return g ? "Present" : "Absent";
   if (t.kind==="morph") return g ? "Abnormal" : "Normal";
   return String(g);
 }
 function valueColor(t){
+  if (t.kind==="region") return t.color;
   if (t.kind==="binary"||t.kind==="morph") return t.grade ? GRADE[2] : GRADE[0];
   return gcol(t.grade);
 }
@@ -282,8 +350,10 @@ function setup(){
   const m = DATA.model||{};
   $("#modelchip").innerHTML = "Model <b>"+(m.backbone||"")+"</b>"+(m.epoch?" · epoch "+m.epoch:"");
   if (DATA.note){ $("#banner").hidden=false; $("#banner").textContent=DATA.note; }
-  const REF = DATA.mode==="reference";
-  if (REF){ document.body.classList.add("ref"); $("#title").textContent="Knee MOAKS · Reference read"; $("#keyshead").textContent="Findings";
+  const REF = DATA.mode==="reference" || DATA.mode==="regions";
+  if (DATA.mode==="regions"){ document.body.classList.add("ref","regmode"); $("#title").textContent="Knee MOAKS · Regions";
+    $("#modelchip").innerHTML="<b>MOAKS subregions</b>"; $("#keyscard").hidden=true; }
+  if (DATA.mode==="reference"){ document.body.classList.add("ref"); $("#title").textContent="Knee MOAKS · Reference read"; $("#keyshead").textContent="Findings";
     $("#modelchip").innerHTML="Grades from the <b>OAI readers</b>"; }
   if (DATA.eval && DATA.eval.auc!=null){
     $("#perfcard").hidden=false;
@@ -293,7 +363,8 @@ function setup(){
       <div><b>${f(e.exact)}</b><small>Exact grade agreement</small></div>
       <div><b>${e.scans}</b><small>Held-out ${e.split} scans</small></div>`;
   }
-  $("#foot").innerHTML = REF ? "OAI MOAKS reference grades with 3DReasonKnee's region masks (nnU-Net, CC BY 4.0). Picking a finding shows the region it is read in. Left knees are shown mirrored so medial is always on the same side." : "Research prototype. Grades are suggestions from a model trained on OAI MOAKS reads, for a trained reader to confirm. Not for clinical use. "+
+  if (DATA.mode==="regions") $("#foot").innerHTML = "MOAKS subregions drawn on this scan. Pick a region to highlight it and see what MOAKS scores there. Left knees are shown mirrored so medial is always on the same side.";
+  else $("#foot").innerHTML = REF ? "OAI MOAKS reference grades with 3DReasonKnee's region masks (nnU-Net, CC BY 4.0). Picking a finding shows the region it is read in. Left knees are shown mirrored so medial is always on the same side." : "Research prototype. Grades are suggestions from a model trained on OAI MOAKS reads, for a trained reader to confirm. Not for clinical use. "+
     "Heat maps show where in each region the model's attention was concentrated. Slice spacing "+DATA.spacing+" mm; left knees are shown mirrored so medial is always on the same side.";
   const sl = $("#slice"); sl.max = D-1; sl.value = st.d; sl.oninput = () => { st.d = +sl.value; draw(); };
   document.querySelectorAll("#layers button").forEach(b => b.onclick = () => {
@@ -388,6 +459,10 @@ function select(i, jump=true){
   document.querySelectorAll(".row").forEach(r => r.classList.toggle("on", +r.dataset.i===i));
   const t = DATA.targets[i];
   if (jump){ [st.d,st.h,st.w] = t.peak; }
+  if (t.kind==="region"){
+    $("#selected").innerHTML = `<div class="t"><span class="pip" style="display:inline-block;background:${t.color};margin-right:8px"></span>${t.label}</div><div class="sub" style="margin-top:4px">MOAKS scores here: ${t.scored||"–"}</div>`;
+    draw(); return;
+  }
   const bars = t.probs.map((p,k)=>`<div style="height:${Math.max(4,p*34)}px;background:${(t.kind==='binary'||t.kind==='morph')?(k?GRADE[2]:GRADE[0]):gcol(k)}"><span>${(t.kind==='binary')?(k?'Yes':'No'):(t.kind==='morph'?(k?'#'+k:'Nl'):k)}</span></div>`).join("");
   $("#selected").innerHTML = `<div style="display:flex;justify-content:space-between;gap:12px;align-items:center">
      <div><div class="t">${t.label}</div><div class="sub">${t.category} · ${DATA.mode==="reference"?"reader grade":"predicted"} <b style="color:${valueColor(t)}">${valueText(t)}</b>${DATA.mode==="reference"?"":" · P(abnormal) "+(t.p*100).toFixed(0)+"%"+(t.flag?" · above its threshold":"")}</div></div>
@@ -402,14 +477,15 @@ function buildFindings(){
     const worst = Math.max(0,...items.filter(([t])=>!["binary","morph","bml-other"].includes(t.kind)).map(([t])=>t.grade),
                            ...items.filter(([t])=>["binary","morph"].includes(t.kind)).map(([t])=>t.grade?2:0));
     const abn = items.filter(([t])=>t.grade>0).sort((a,b)=>b[0].p-a[0].p);
-    const summ = abn.length ? abn.slice(0,4).map(([t])=>shortName(t)+" "+valueText(t)).join(", ")+(abn.length>4?" …":"") : "No findings";
+    const summ = DATA.mode==="regions" ? items.map(([t])=>t.sub||"").filter(Boolean).join(" · ") :
+      abn.length ? abn.slice(0,4).map(([t])=>shortName(t)+" "+valueText(t)).join(", ")+(abn.length>4?" …":"") : "No findings";
     const rows = el("div",{class:"rows"});
     items.sort((a,b)=>(b[0].grade>0)-(a[0].grade>0) || b[0].p-a[0].p);
     const nRest = items.filter(([t])=>!(t.grade>0||t.flag)).length;
     for (const [t,i] of items){
       const row = el("div",{class:"row"+((t.grade>0||t.flag)?"":" rest"),"data-i":i,onclick:()=>select(i)});
       row.appendChild(el("div",{text:t.label,title:t.name}));
-      row.appendChild(el("span",{class:"v",text:valueText(t),style:"background:"+valueColor(t)}));
+      row.appendChild(el("span",{class:"v",text:valueText(t),style:"background:"+valueColor(t)+(t.kind==="region"?";width:14px;height:14px;padding:0":"")}));
       const meter = el("div",{},[el("div",{class:"meter"},[el("i",{style:`width:${(t.p*100).toFixed(0)}%;background:${t.flag?GRADE[2]:'#636366'}`})]), el("small",{text:"P(abnormal) "+(t.p*100).toFixed(0)+"%"})]);
       row.appendChild(meter);
       rows.appendChild(row);
@@ -418,7 +494,7 @@ function buildFindings(){
       onclick:e=>e.currentTarget.closest(".group").classList.add("showall")}));
     const g = el("div",{class:"group"+(abn.length?"":" collapsed showall")},[
       el("div",{class:"gh",onclick:e=>e.currentTarget.parentNode.classList.toggle("collapsed")},[
-        el("span",{class:"pip",style:"background:"+gcol(worst)}), el("span",{class:"n",text:s.name}), el("span",{class:"s",text:summ})]),
+        el("span",{class:"pip",style:"background:"+(DATA.mode==="regions"?"#636366":gcol(worst))}), el("span",{class:"n",text:s.name}), el("span",{class:"s",text:summ})]),
       rows]);
     box.appendChild(g);
   }
@@ -459,10 +535,12 @@ function buildKnee(){
   for (const d of ["M170 30c60 0 92 24 92 56s-42 66-92 74c-50-8-92-42-92-74s32-56 92-56z",
     "M66 214c0-14 34-20 104-20s104 6 104 20l6 108c0 30-22 44-46 44-20 0-32-14-34-32l-4-50c-4-12-14-16-26-16s-22 4-26 16l-4 50c-2 18-14 32-34 32-24 0-46-14-46-44z",
     "M58 430c0-26 40-30 112-30s112 4 112 30l4 50c0 26-34 30-116 30s-116-4-116-30z"]) svg.appendChild(mk("path",{d,fill:"url(#bone)",opacity:".9"}));
-  const paint=(node,sub)=>{ const [g,best]=subGrade(sub);
-    node.setAttribute("fill", g<=0?"#C9DCEE":gcol(g)); node.setAttribute("fill-opacity", g<0?".25":g===0?".55":".92");
+  const paint=(node,sub)=>{ let [g,best]=subGrade(sub);
+    const ri = DATA.mode==="regions" ? DATA.targets.findIndex(t=>t.sub===sub) : -1;
+    if (ri>=0){ best=ri; node.setAttribute("fill", DATA.targets[ri].color); node.setAttribute("fill-opacity",".9"); }
+    else { node.setAttribute("fill", g<=0?"#C9DCEE":gcol(g)); node.setAttribute("fill-opacity", g<0?".25":g===0?".55":".92"); }
     node.setAttribute("stroke","#1C1C1E"); node.setAttribute("stroke-width","1.2"); node.classList.add("r");
-    const ti=document.createElementNS(NS,"title"); ti.textContent=sub+(g<0?"":" · grade "+g); node.appendChild(ti);
+    const ti=document.createElementNS(NS,"title"); ti.textContent=sub+(g<0||ri>=0?"":" · grade "+g); node.appendChild(ti);
     if (best>=0) node.addEventListener("click",()=>select(best)); svg.appendChild(node); };
   for (const [sub,d] of Object.entries(SURF)) paint(mk("path",{d}),sub);
   for (const [sub,[cx,cy,rx,ry,y0,y1]] of Object.entries(BANDS)){
@@ -471,6 +549,7 @@ function buildKnee(){
   }
   { const [g,best]=subGrade("TSS"); const n=mk("path",{d:"M164 440c4-10 8-10 10-2 2-8 6-8 10 2z"}); paint(n,"TSS"); }
   for (const [code,[x,y]] of Object.entries(OST)){
+    if (DATA.mode==="regions") continue;
     const i=DATA.targets.findIndex(t=>t.ost===code); const g=i>=0?DATA.targets[i].grade:-1;
     const c=mk("circle",{cx:x,cy:y,r:g>0?8:6,fill:g<0?"#3A3A3C":g===0?"#8E8E93":gcol(g),stroke:"#1C1C1E","stroke-width":"2"}); c.classList.add("r");
     const ti=document.createElementNS(NS,"title"); ti.textContent=code+(g<0?"":" · grade "+g); c.appendChild(ti);
@@ -482,7 +561,8 @@ function buildKnee(){
     [V,R,A] = await Promise.all([inflate(DATA.volume), inflate(DATA.regions), inflate(DATA.attention)]);
     setup();
     const first = DATA.targets.map((t,i)=>[t,i]).filter(([t])=>t.flag).sort((a,b)=>b[0].p-a[0].p)[0];
-    if (first) select(first[1]); else draw();
+    const startAt = DATA.mode==="regions" ? DATA.targets.findIndex(t=>t.sub==="MFc") : -1;
+    if (startAt>=0) select(startAt); else if (first) select(first[1]); else draw();
   } catch(e){ $("#loading").textContent = "Could not open the report data: "+e; return; }
   $("#loading").remove();
 })();
