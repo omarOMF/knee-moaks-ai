@@ -58,11 +58,14 @@ def evaluate(work: Path, checkpoint: Path, out: Path, split: str = "test", devic
     log("Bootstrapping confidence intervals by participant…")
     ci = metrics.bootstrap(modeled, probs, ys, rows.participant.to_numpy(), thr, n_boot=n_boot)
 
+    readers = metrics.reader_comparison(modeled, per)
     per.to_csv(out / "metrics_per_target.csv", index=False)
+    readers.to_csv(out / "agreement_vs_readers.csv", index=False)
     np.savez_compressed(out / "predictions.npz", probs=probs, y=ys, study_id=rows.study_id.to_numpy())
     result = {"split": split, "scans": int(len(rows)), "participants": int(rows.participant.nunique()),
-              "checkpoint": str(checkpoint), "summary": summ, "ci95": ci, "published": PUBLISHED}
-    (out / "metrics_summary.json").write_text(json.dumps(result, indent=1))
+              "checkpoint": str(checkpoint), "summary": summ, "ci95": ci, "published": PUBLISHED,
+              "readers": readers.to_dict("records"), "readers_source": metrics.READER_SOURCE}
+    (out / "metrics_summary.json").write_text(json.dumps(result, indent=1, default=float))
     (out / "summary.md").write_text(_markdown(result, per))
     _figures(modeled, probs, ys, per, out)
     log(_markdown(result, per).split("\n## Per target")[0])
@@ -94,6 +97,15 @@ def _markdown(res: dict, per: pd.DataFrame) -> str:
             f"{_fmt(m['balanced_accuracy'], ci.get(f'{cat}|balanced_accuracy'))} | "
             f"{_fmt(m['exact_accuracy'], ci.get(f'{cat}|exact_accuracy'))} | {_fmt(m['kappa_qw'])} |"
         )
+    if res.get("readers"):
+        lines += ["", "## Agreement with the OAI readers, next to the agreement between two expert readers", "",
+                  "Linear-weighted kappa. A model trained on readers' grades should not be expected to agree with a "
+                  "reader better than a second reader does; features where readers disagree will stay weak.", "",
+                  "| MOAKS feature | Where | Targets | Model vs reader | Reader vs reader | Ratio |", "|---|---|---:|---|---|---|"]
+        for r in res["readers"]:
+            lines.append(f"| {r['feature']} | {r['where'] or '–'} | {r['targets']} | {_fmt(r['model_kappa'])} | "
+                         f"{_fmt(r['reader_kappa'])} | {_fmt(r['ratio'])} |")
+        lines += ["", f"Reader vs reader: {res['readers_source']}."]
     lines += ["", "Published results on OAI knees (different target sets and splits, so indicative only):", ""]
     for p in res["published"]:
         lines.append(f"* {p['study']}: {p['metric']} {p['value']:.3f}")

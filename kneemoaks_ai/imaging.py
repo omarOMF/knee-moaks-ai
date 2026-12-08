@@ -389,3 +389,68 @@ def side_code(knee_side) -> str:
     if s in ("2", "L", "LEFT"):
         return "L"
     raise ValueError(f"unknown knee side {knee_side!r}")
+
+
+# ---------------------------------------------------------------- several scans of one knee
+
+
+def build_volumes(
+    files: dict[str, Path],
+    roles: list[str],
+    side: str,
+    spacing: float,
+    shape: tuple[int, int, int],
+    mask_file: Path | None = None,
+    mask_role: str = "sag_3d",
+    lut: np.ndarray | None = None,
+    register: bool = True,
+    log=None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, Geometry, dict]:
+    """All scans of one knee on one standardized grid.
+
+    ``files`` maps role -> NIfTI file. The grid is centred on the first role in ``roles`` that is
+    present (the reference); every other scan is resampled onto it from scanner coordinates and then
+    registered rigidly to it. The mask (drawn on the ``mask_role`` scan) follows that scan's transform.
+
+    Returns images (S, D, H, W) uint8 in ``roles`` order (zeros where missing), present (S,) bool,
+    seg (D, H, W) or None, the geometry, and a dict with the registration results.
+    """
+    from . import register as reg
+
+    ref = next((r for r in roles if r in files), None)
+    if ref is None:
+        raise ValueError(f"none of the scans {roles} is available")
+    ref_img = nib.load(str(files[ref]))
+    geo = standard_grid(ref_img, side, spacing, shape)
+    raw: dict[str, np.ndarray] = {}
+    for r in roles:
+        if r in files:
+            img = ref_img if r == ref else nib.load(str(files[r]))
+            raw[r] = _resample_to(img, geo.affine, shape, order=1)
+    seg = None
+    if mask_file is not None:
+        lab = _resample_to(nib.load(str(mask_file)), geo.affine, shape, order=0).astype(np.int64)
+        seg = np.clip(lab, 0, 255).astype(np.uint8)
+    info: dict = {"reference": ref}
+    if register:
+        for r in roles:
+            if r == ref or r not in raw:
+                continue
+            t = reg.rigid(raw[ref], raw[r], spacing)
+            info[r] = t.to_dict()
+            if log:
+                log(f"    {r} -> {ref}: {t.shift_mm:.1f} mm, {t.angle_deg:.1f} deg{'' if t.accepted else ' (rejected, scanner coordinates kept)'}")
+            raw[r] = reg.apply(t, raw[r], spacing, order=1)
+            if r == mask_role and seg is not None:
+                seg = reg.apply(t, seg, spacing, order=0)
+    if seg is not None and mask_role not in raw and log:
+        log(f"    the mask was drawn on {mask_role}, which is missing; it stays in scanner coordinates")
+    if seg is not None and lut is not None:
+        seg = lut[seg]
+    images = np.zeros((len(roles), *shape), np.uint8)
+    present = np.zeros(len(roles), bool)
+    for i, r in enumerate(roles):
+        if r in raw:
+            images[i] = scale_intensity(raw[r])
+            present[i] = True
+    return images, present, seg, geo, info

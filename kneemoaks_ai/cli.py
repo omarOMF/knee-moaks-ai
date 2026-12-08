@@ -1,5 +1,7 @@
 """kneemoaks-ai: automated MOAKS scoring of knee MRI.
 
+  kneemoaks-ai oai-list  --image03 image03.txt --out LIST    which OAI series to download (one archive per series)
+  kneemoaks-ai oai-unpack --archives DIR --out OAI          unpack the downloaded archives
   kneemoaks-ai inspect   --reasonknee DATA                  check the label files, list the MOAKS targets
   kneemoaks-ai prepare   --reasonknee DATA --oai OAI --out WORK   convert and cache the scans
   kneemoaks-ai train     --work WORK --out RUN              train the model
@@ -67,17 +69,18 @@ def cmd_evaluate(a):
 
     out = Path(a.out or Path(a.checkpoint).parent / f"eval_{a.split}")
     evaluate(Path(a.work), Path(a.checkpoint), out, split=a.split, device=a.device, n_boot=a.bootstrap, log=_log)
-    _log(f"Wrote {out}/summary.md, metrics_per_target.csv and roc_by_category.png")
+    _log(f"Wrote {out}/summary.md, metrics_per_target.csv, agreement_vs_readers.csv and roc_by_category.png")
 
 
 def cmd_predict(a):
     from .predict import predict, write_outputs
 
     t0 = time.time()
-    pred = predict(Path(a.checkpoint), Path(a.input), side=a.side, device=a.device)
+    pred = predict(Path(a.checkpoint), Path(a.input), side=a.side, device=a.device, log=_log)
     ev = _find_eval(Path(a.checkpoint))
     files = write_outputs(pred, Path(a.out), eval_summary=ev, title_note=a.note or "")
-    _log(f"Scored in {time.time() - t0:.1f}s. Report: {files['report']}")
+    _log(f"Scored in {time.time() - t0:.1f}s from {', '.join(pred.model_info.get('scans_read', []))}.")
+    _log(f"  {files['json']}  {files['csv']}  {files['report']}")
     flagged = [(pred.targets[i].label, int(pred.grades[i]), float(pred.p_abnormal[i]))
                for i in range(len(pred.targets)) if pred.flagged(i)]
     for label, g, p in sorted(flagged, key=lambda x: -x[2])[:12]:
@@ -218,14 +221,40 @@ def cmd_demo(a):
     _log("5/5 Scoring one held-out knee from its DICOM folder…")
     import pandas as pd
 
-    test = pd.read_csv(data / "split_files" / "test_split.csv", dtype=str).iloc[0]
-    series = out / "synthetic" / "OAI" / "00mDESS" / "0.C.2" / test.patient_id / test.study_folder / test.series_folder
-    pred = predict(ckpt, series, device=a.device)
+    test = pd.read_csv(data / "split_files" / "test_split.csv", dtype=str).iloc[a.knee]
+    study = out / "synthetic" / "OAI" / "00mDESS" / "0.C.2" / test.patient_id / test.study_folder
+    pred = predict(ckpt, study, device=a.device, log=_log)
     files = write_outputs(pred, out / "report", eval_summary=ev,
                           title_note="Synthetic demo: a geometric phantom, not a real knee. It shows the pipeline working end to end; real results need training on OAI.")
     _log(f"Done. Report: {files['report']}")
     if a.open:
         webbrowser.open(Path(files["report"]).resolve().as_uri())
+
+
+def cmd_oai_list(a):
+    from .series import download_list
+
+    roles = [r.strip() for r in a.series.split(",")]
+    visits = [v.strip() for v in a.visits.split(",")] if a.visits else None
+    pids = None
+    if a.reasonknee:
+        import pandas as pd
+
+        from .prepare import split_files
+
+        pids = set()
+        for f in split_files(Path(a.reasonknee)).values():
+            pids |= set(pd.read_csv(f, dtype=str).patient_id)
+    n = download_list(Path(a.image03), Path(a.out), roles, visits, pids)
+    _log(f"{n} series selected: {Path(a.out).with_suffix('.txt')} (addresses for NDA's download tool) "
+         f"and {Path(a.out).with_suffix('.csv')}")
+
+
+def cmd_oai_unpack(a):
+    from .series import unpack_archives
+
+    n = unpack_archives(Path(a.archives), Path(a.out), log=_log)
+    _log(f"Unpacked {n} archives into {a.out}")
 
 
 def main(argv=None):
@@ -297,11 +326,25 @@ def main(argv=None):
     s.add_argument("--input", required=True)
     s.set_defaults(fn=cmd_series)
 
+    s = sub.add_parser("oai-list", help="which OAI series to download, from NDA's image03 manifest")
+    s.add_argument("--image03", required=True, help="image03.txt from the NDA package of the OAI collection")
+    s.add_argument("--out", required=True, help="output name; writes NAME.txt and NAME.csv")
+    s.add_argument("--series", default="sag_fs,cor,sag_3d")
+    s.add_argument("--visits", default="00M", help="comma-separated, e.g. 00M,12M,24M")
+    s.add_argument("--reasonknee", help="only the participants in 3DReasonKnee's split files")
+    s.set_defaults(fn=cmd_oai_list)
+
+    s = sub.add_parser("oai-unpack", help="unpack the downloaded OAI archives")
+    s.add_argument("--archives", required=True)
+    s.add_argument("--out", required=True)
+    s.set_defaults(fn=cmd_oai_unpack)
+
     s = sub.add_parser("demo", help="run everything on synthetic knees")
     s.add_argument("--out", default="kneemoaks-demo")
     s.add_argument("--n", type=int, default=120)
     s.add_argument("--epochs", type=int)
     s.add_argument("--seed", type=int, default=0)
+    s.add_argument("--knee", type=int, default=0, help="which held-out knee to score for the report")
     s.add_argument("--device")
     s.add_argument("--open", action="store_true")
     s.set_defaults(fn=cmd_demo)

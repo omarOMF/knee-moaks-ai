@@ -1,4 +1,5 @@
-# One modern NVIDIA GPU (24 GB or more). OAI DESS at 0.7 mm, 160 x 192 x 192.
+# One modern NVIDIA GPU (24 GB or more). OAI fat-suppressed sagittal, coronal and DESS, on a 0.7 mm grid of 160 x 192 x 192.
+series: [sag_fs, cor, sag_3d]   # fat-suppressed sagittal first: it defines the grid
 spacing_mm: 0.7
 shape: [160, 192, 192]
 backbone: resnet34

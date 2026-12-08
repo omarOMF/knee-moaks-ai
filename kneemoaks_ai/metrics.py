@@ -46,6 +46,7 @@ def per_target(targets: list[Target], probs: np.ndarray, y: np.ndarray, threshol
             "exact_accuracy": float((pred == yt).mean()),
             "within_one": float((np.abs(pred - yt) <= 1).mean()),
             "kappa_qw": _qwk(yt, pred, t.n_classes) if t.n_classes > 2 else np.nan,
+            "kappa_lw": _lwk(yt, pred, t.n_classes),
             "kappa": _kappa(yt, pred),
             "threshold": thr,
         }
@@ -62,6 +63,13 @@ def _qwk(y, pred, k) -> float:
     if len(np.unique(np.concatenate([y, pred]))) < 2:
         return np.nan
     return float(cohen_kappa_score(y, pred, labels=list(range(k)), weights="quadratic"))
+
+
+def _lwk(y, pred, k) -> float:
+    """Linear-weighted kappa, the statistic MOAKS's reliability study reported (equals plain kappa for 2 classes)."""
+    if len(np.unique(np.concatenate([y, pred]))) < 2:
+        return np.nan
+    return float(cohen_kappa_score(y, pred, labels=list(range(k)), weights="linear"))
 
 
 def _kappa(y, pred) -> float:
@@ -106,6 +114,7 @@ def _means(g: pd.DataFrame) -> dict:
         "balanced_accuracy": float(np.nanmean(g.balanced_accuracy)) if g.balanced_accuracy.notna().any() else None,
         "exact_accuracy": float(np.nanmean(g.exact_accuracy)),
         "kappa_qw": float(np.nanmean(g.kappa_qw)) if g.kappa_qw.notna().any() else None,
+        "kappa_lw": float(np.nanmean(g.kappa_lw)) if "kappa_lw" in g and g.kappa_lw.notna().any() else None,
     }
 
 
@@ -132,3 +141,73 @@ def bootstrap(targets: list[Target], probs: np.ndarray, y: np.ndarray, participa
         for (cat, k), v in draws.items()
         if len(v) >= max(20, n_boot // 5)
     }
+
+
+# ---------------------------------------------------------------- how well two expert readers agree
+
+# Inter-reader linear-weighted kappa from the MOAKS reliability study: two expert readers, 20 OAI knees
+# (KL 2-3). Hunter DJ et al., Osteoarthritis Cartilage 2011;19:990-1002, Table 6, doi:10.1016/j.joca.2011.05.004.
+# A model trained on readers' grades should not be expected to agree with a reader better than a second reader does.
+READER_KAPPA = {
+    ("Cartilage area", "femoral"): 0.62, ("Cartilage area", "tibial"): 0.36, ("Cartilage area", "patellar"): 0.71,
+    ("Cartilage full-thickness", "femoral"): 0.79, ("Cartilage full-thickness", "tibial"): 0.73,
+    ("Cartilage full-thickness", "patellar"): 0.85,
+    ("BML size", "femoral"): 0.82, ("BML size", "tibial"): 0.96, ("BML size", "patellar"): 0.87,
+    ("BML size", "subspinous"): 0.76,
+    ("BML number", "femoral"): 0.78, ("BML number", "tibial"): 0.82, ("BML number", "patellar"): 0.93,
+    ("BML number", "subspinous"): 0.72,
+    ("BML % not cyst", "femoral"): 0.74, ("BML % not cyst", "tibial"): 0.74, ("BML % not cyst", "patellar"): 1.00,
+    ("BML % not cyst", "subspinous"): 0.65,
+    ("Meniscal morphology", "medial"): 0.97, ("Meniscal morphology", "lateral"): 0.95,
+    ("Meniscal extrusion", "medial"): 0.66, ("Meniscal extrusion", "lateral"): 0.79,
+    ("Osteophytes", "femoral"): 0.80, ("Osteophytes", "tibial"): 0.49, ("Osteophytes", "patellar"): 0.64,
+    ("Hoffa-synovitis", ""): 0.70, ("Effusion-synovitis", ""): 0.72,
+}
+READER_SOURCE = "Hunter et al. 2011, two expert readers, 20 OAI knees (doi:10.1016/j.joca.2011.05.004)"
+_BONE = {"femur": "femoral", "tibia": "tibial", "patella": "patellar"}
+
+
+def reader_feature(region_key: str, field: str) -> tuple[str, str] | None:
+    """The MOAKS reliability feature a target belongs to, as a key of READER_KAPPA, or None."""
+    k, f = region_key.lower(), field.lower()
+    bone = "subspinous" if "subspinous" in k else _BONE.get(k.split("_")[0], "")
+    if k.endswith("_bml"):
+        if f.startswith("size"):
+            return ("BML size", bone)
+        if f.startswith("number"):
+            return ("BML number", bone)
+        if f.startswith("%"):
+            return ("BML % not cyst", bone)
+    if k.endswith("cartilage_lesion") and bone != "subspinous":
+        return ("Cartilage area", bone) if f == "size" else ("Cartilage full-thickness", bone)
+    if k.endswith("_osteophyte"):
+        return ("Osteophytes", bone)
+    if "meniscus" in k and "morpholog" in k:
+        return ("Meniscal morphology", "medial" if "medial" in k else "lateral")
+    if "meniscus" in k and "extrusion" in k:
+        return ("Meniscal extrusion", "medial" if "medial" in k else "lateral")
+    if "hoffa" in k:
+        return ("Hoffa-synovitis", "")
+    if "effusion" in k:
+        return ("Effusion-synovitis", "")
+    return None
+
+
+def reader_comparison(targets: list[Target], per: pd.DataFrame) -> pd.DataFrame:
+    """Per MOAKS feature: the model's mean linear-weighted kappa with the readers, next to two readers' kappa."""
+    by_name = {t.name: t for t in targets}
+    rows = []
+    for r in per.to_dict("records"):
+        t = by_name.get(r["target"])
+        feat = reader_feature(t.region_key, t.field) if t else None
+        if feat is None or feat not in READER_KAPPA:
+            continue
+        rows.append({"feature": feat[0], "where": feat[1], "kappa_lw": r.get("kappa_lw", np.nan), "n_abnormal": r["n_abnormal"]})
+    if not rows:
+        return pd.DataFrame(columns=["feature", "where", "targets", "model_kappa", "reader_kappa", "ratio"])
+    df = pd.DataFrame(rows)
+    out = (df.groupby(["feature", "where"]).agg(targets=("kappa_lw", "size"), model_kappa=("kappa_lw", "mean"))
+           .reset_index())
+    out["reader_kappa"] = [READER_KAPPA[(a, b)] for a, b in zip(out.feature, out["where"])]
+    out["ratio"] = out.model_kappa / out.reader_kappa
+    return out

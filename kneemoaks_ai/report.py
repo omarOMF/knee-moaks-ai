@@ -63,13 +63,21 @@ def payload(pred, eval_summary: dict | None = None, note: str = "") -> dict:
             "sub": regions.subregion_code(t.region_key),
             "ost": ost,
             "kind": _kind(t),
+            "relied": pred.relied_on(i) if hasattr(pred, "relied_on") else {},
         })
     ev = None
     if eval_summary:
         s = eval_summary.get("summary", {}).get("overall", {})
         ev = {"auc": s.get("auc"), "bacc": s.get("balanced_accuracy"), "exact": s.get("exact_accuracy"),
               "scans": eval_summary.get("scans"), "split": eval_summary.get("split")}
+    from .series import ROLES
+
+    vols = getattr(pred, "volumes", None) or {}
+    order = [r for r in (getattr(pred, "roles", None) or list(vols)) if r in vols]
+    scans = [{"role": r, "label": ROLES.get(r, r), "data": _pack(vols[r].astype(np.uint8))} for r in order]
     return {
+        "scans": scans,
+        "roleNames": ROLES,
         "dims": [D, H, W],
         "coarse": [Dp, h, w],
         "stride": pred.stride,
@@ -156,8 +164,10 @@ def write_regions_report(volume, seg, out: Path, study: dict, spacing: float, no
     return out
 
 
-def write_report(pred, out: Path, eval_summary: dict | None = None, note: str = "") -> Path:
-    data = json.dumps(payload(pred, eval_summary, note), separators=(",", ":"))
+def write_report(pred, out: Path, eval_summary: dict | None = None, note: str = "", moaks_doc: dict | None = None) -> Path:
+    pl = payload(pred, eval_summary, note)
+    pl["moaks"] = moaks_doc
+    data = json.dumps(pl, separators=(",", ":"), default=str)
     html = TEMPLATE.replace("/*__DATA__*/null", data)
     out = Path(out)
     out.write_text(html, encoding="utf-8")
@@ -250,6 +260,15 @@ footer{color:var(--muted);font-size:12px;padding:0 28px 30px;max-width:1100px}
 .stat b{font-size:20px;font-weight:600;letter-spacing:-.02em}
 .stat small{color:var(--muted);font-size:11.5px}
 .loading{position:fixed;inset:0;display:grid;place-items:center;background:var(--bg);z-index:50;color:var(--muted)}
+.relied{margin-top:10px;font-size:11.5px;color:var(--muted)}
+.relied .bar{display:flex;height:8px;border-radius:4px;overflow:hidden;margin:5px 0 4px;background:var(--line)}
+.relied .bar i{display:block;height:100%}
+.relied .lab{display:flex;gap:12px;flex-wrap:wrap}
+.relied .lab span{display:inline-flex;align-items:center;gap:5px}
+.relied .lab b{color:var(--text);font-weight:600}
+.dl{display:inline-flex;align-items:center;gap:6px;padding:6px 11px;border-radius:999px;background:var(--card);border:1px solid var(--line);
+color:var(--text);font:inherit;font-size:12px;cursor:pointer}
+.dl:hover{border-color:var(--accent)}
 </style>
 </head>
 <body>
@@ -260,6 +279,8 @@ footer{color:var(--muted);font-size:12px;padding:0 28px 30px;max-width:1100px}
   <div class="spacer"></div>
   <span class="chip" id="sidechip"></span>
   <span class="chip" id="modelchip"></span>
+  <button class="dl" id="dljson" hidden>⤓ MOAKS JSON</button>
+  <button class="dl" id="dlcsv" hidden>⤓ MOAKS CSV</button>
 </header>
 <div class="banner" id="banner" hidden></div>
 <main>
@@ -274,6 +295,7 @@ footer{color:var(--muted);font-size:12px;padding:0 28px 30px;max-width:1100px}
         </div>
       </div>
       <div class="controls">
+        <div class="seg" id="scans" hidden></div>
         <div class="seg" id="layers">
           <button data-k="regions" class="on">Regions</button>
           <button data-k="heat" class="on">Heat map</button>
@@ -332,8 +354,9 @@ function valueColor(t){
   return gcol(t.grade);
 }
 
-let V, R, A, D, H, W, Dp, Hc, Wc, S, CELL;
-const st = {d:0,h:0,w:0,sel:-1,regions:true,heat:true};
+let V, R, A, D, H, W, Dp, Hc, Wc, S, CELL, SCANS=[];
+const st = {d:0,h:0,w:0,sel:-1,regions:true,heat:true,scan:0};
+const SCANCOL = {sag_fs:"#64D2FF", cor:"#BF5AF2", sag_3d:"#FFD60A"};
 const COLORS = DATA.segClasses.map(c => hex(c.color));
 
 function setup(){
@@ -378,6 +401,19 @@ function setup(){
   });
   const used = new Uint8Array(256); for (let i=0;i<R.length;i++) used[R[i]]=1; const lg = $("#legend");
   DATA.segClasses.forEach((c,i) => { if (i>0 && used[i]) lg.appendChild(el("span",{},[el("i",{style:"background:"+c.color}), document.createTextNode(c.label)])); });
+  if (SCANS.length > 1){
+    const sb = $("#scans"); sb.hidden = false;
+    SCANS.forEach((sc,k) => { const b = el("button",{text:sc.label, class:k===0?"on":"", onclick:()=>{
+      st.scan=k; V=sc.arr; sb.querySelectorAll("button").forEach((x,j)=>x.classList.toggle("on", j===k)); draw(); }}); sb.appendChild(b); });
+  }
+  if (DATA.moaks){
+    const save=(name,type,text)=>{ const a=el("a",{href:URL.createObjectURL(new Blob([text],{type})),download:name}); document.body.appendChild(a); a.click(); a.remove(); };
+    $("#dljson").hidden=false; $("#dlcsv").hidden=false;
+    $("#dljson").onclick=()=>save("moaks.json","application/json",JSON.stringify(DATA.moaks,null,1));
+    $("#dlcsv").onclick=()=>{ const it=DATA.moaks.items; const cols=["target","label","category","structure","subregion","grade","p_abnormal","flagged"];
+      const q=v=>{ v=String(v); return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v; };
+      save("moaks.csv","text/csv",[cols.join(",")].concat(it.map(r=>cols.map(c=>q(r[c])).join(","))).join("\n")); };
+  }
   views.forEach(v => bindView(v));
   document.addEventListener("keydown", e => {
     if (e.key==="ArrowUp"||e.key==="ArrowDown"){ st.d = clamp(st.d + (e.key==="ArrowUp"?1:-1),0,D-1); draw(); e.preventDefault(); }
@@ -466,8 +502,15 @@ function select(i, jump=true){
   const bars = t.probs.map((p,k)=>`<div style="height:${Math.max(4,p*34)}px;background:${(t.kind==='binary'||t.kind==='morph')?(k?GRADE[2]:GRADE[0]):gcol(k)}"><span>${(t.kind==='binary')?(k?'Yes':'No'):(t.kind==='morph'?(k?'#'+k:'Nl'):k)}</span></div>`).join("");
   $("#selected").innerHTML = `<div style="display:flex;justify-content:space-between;gap:12px;align-items:center">
      <div><div class="t">${t.label}</div><div class="sub">${t.category} · ${DATA.mode==="reference"?"reader grade":"predicted"} <b style="color:${valueColor(t)}">${valueText(t)}</b>${DATA.mode==="reference"?"":" · P(abnormal) "+(t.p*100).toFixed(0)+"%"+(t.flag?" · above its threshold":"")}</div></div>
-     ${DATA.mode==="reference"?"":`<div class="bars" style="width:${Math.min(220,t.probs.length*30)}px;margin-bottom:14px">${bars}</div>`}</div>`;
+     ${DATA.mode==="reference"?"":`<div class="bars" style="width:${Math.min(220,t.probs.length*30)}px;margin-bottom:14px">${bars}</div>`}</div>${reliedHTML(t)}`;
   draw();
+}
+function reliedHTML(t){
+  const r=t.relied||{}; const ks=Object.keys(r); if (ks.length<2) return "";
+  const nm=k=>(DATA.roleNames&&DATA.roleNames[k])||k;
+  return `<div class="relied">Where the model looked, it read mostly from
+    <div class="bar">${ks.map(k=>`<i style="width:${(r[k]*100).toFixed(1)}%;background:${SCANCOL[k]||'#8E8E93'}"></i>`).join("")}</div>
+    <div class="lab">${ks.map(k=>`<span><i class="pip" style="background:${SCANCOL[k]||'#8E8E93'};width:8px;height:8px"></i>${nm(k)} <b>${(r[k]*100).toFixed(0)}%</b></span>`).join("")}</div></div>`;
 }
 function buildFindings(){
   const box = $("#groups"); box.innerHTML="";
@@ -559,6 +602,8 @@ function buildKnee(){
 (async () => {
   try {
     [V,R,A] = await Promise.all([inflate(DATA.volume), inflate(DATA.regions), inflate(DATA.attention)]);
+    SCANS = await Promise.all((DATA.scans||[]).map(async sc => ({...sc, arr: await inflate(sc.data)})));
+    if (SCANS.length) V = SCANS[0].arr;
     setup();
     const first = DATA.targets.map((t,i)=>[t,i]).filter(([t])=>t.flag).sort((a,b)=>b[0].p-a[0].p)[0];
     const startAt = DATA.mode==="regions" ? DATA.targets.findIndex(t=>t.sub==="MFc") : -1;

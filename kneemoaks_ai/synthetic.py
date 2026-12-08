@@ -8,6 +8,13 @@ bone marrow lesions, cartilage loss, osteophytes, effusion, Hoffa signal, ACL te
 signal, popliteal cysts. One target, pes anserine bursitis, is labelled at random with nothing
 drawn, as a check that the model doesn't learn what isn't there (its AUC should stay near 0.5).
 
+Each knee is written as three OAI-style series of the same session: a sagittal 3D DESS, a sagittal
+fat-suppressed intermediate-weighted TSE (thicker slices) and a coronal intermediate-weighted TSE. The
+contrasts follow the real ones in the ways that matter here: bone marrow lesions are bright on the
+fat-suppressed scan and faint on DESS, marrow fat is dark on the fat-suppressed scan and bright on the
+coronal one. The knee moves a little between series, as patients do, so the scans must be registered;
+the region mask is drawn on the DESS grid, as 3DReasonKnee's masks are.
+
 Nothing here resembles real anatomy closely enough for a model trained on it to be used on
 real scans.
 """
@@ -39,12 +46,19 @@ class Phantom:
         )
         self.u, self.v, self.s = u, v, s  # u: medial->lateral, v: superior->inferior, s: anterior->posterior
         self.lab = np.zeros((D, H, W), np.uint8)
-        self.img = np.zeros((D, H, W), np.float32)
+        self.img = np.zeros((D, H, W), np.float32)  # DESS
+        self.fs = np.zeros((D, H, W), np.float32)  # sagittal IW TSE, fat-suppressed
+        self.iw = np.zeros((D, H, W), np.float32)  # coronal IW TSE, not fat-suppressed
         self.grades: dict[str, dict[str, int]] = {}
         # small per-knee jitter in position and size
         self.dv = rng.uniform(-0.03, 0.03)
         self.ds = rng.uniform(-0.03, 0.03)
         self.k = rng.uniform(0.93, 1.07)
+
+    def paint(self, m, dess, fs, iw):
+        """Set voxels ``m`` in the three contrasts (each a value or an array to take values from)."""
+        for arr, v in ((self.img, dess), (self.fs, fs), (self.iw, iw)):
+            arr[m] = v[m] if isinstance(v, np.ndarray) else v
 
     # ---- geometry helpers
     def ell(self, cu, cv, cs, ru, rv, rs):
@@ -68,8 +82,10 @@ class Phantom:
     def build(self):
         rng = self.rng
         lab, img = self.lab, self.img
-        tissue = 0.33 + 0.05 * ndimage.gaussian_filter(rng.normal(size=img.shape), 3).astype(np.float32) * 6
-        img[:] = tissue
+        tex = ndimage.gaussian_filter(rng.normal(size=img.shape), 3).astype(np.float32) * 6
+        self.img[:] = 0.33 + 0.05 * tex
+        self.fs[:] = 0.24 + 0.04 * tex
+        self.iw[:] = 0.40 + 0.05 * tex
         u, v, s = self.u, self.v - self.dv, self.s - self.ds
         side_m = u < 0.5
 
@@ -84,11 +100,11 @@ class Phantom:
         tcart = tibia & (v < 0.595)
         tibia_bone = tibia & ~tcart
         pcart = ndimage.binary_dilation(patella, iterations=2) & ~patella & (s > 0.15) & (s < 0.26)
-        marrow = 0.46 + 0.04 * ndimage.gaussian_filter(rng.normal(size=img.shape), 2).astype(np.float32) * 5
+        mtex = ndimage.gaussian_filter(rng.normal(size=img.shape), 2).astype(np.float32) * 5
         for m in (femur, tibia_bone, patella):
-            img[m] = marrow[m]
+            self.paint(m, 0.46 + 0.04 * mtex, 0.12 + 0.03 * mtex, 0.80 + 0.04 * mtex)
         for m in (fcart, tcart, pcart):
-            img[m] = 0.86
+            self.paint(m, 0.86, 0.50, 0.55)
 
         # subregion labels
         part_f = np.where(s < 0.40, 0, np.where(s < 0.62, 1, 2))
@@ -123,15 +139,15 @@ class Phantom:
             ("medial", "body"): body_m, ("lateral", "anterior"): horn_a & (u > 0.55),
             ("lateral", "posterior"): horn_p & (u > 0.55), ("lateral", "body"): body_l,
         }
-        img[mm | lm] = 0.07
+        self.paint(mm | lm, 0.07, 0.05, 0.06)
         lab[mm] = L["medial_meniscus"]
         lab[lm] = L["lateral_meniscus"]
         acl = self.segment((0.5, 0.58, 0.46), (0.53, 0.42, 0.66), 0.018) & (u > 0.44) & (u < 0.56)
         pcl = self.segment((0.5, 0.64, 0.74), (0.47, 0.41, 0.50), 0.02) & (u > 0.43) & (u < 0.57)
         tendon = self.segment((0.5, 0.43, 0.15), (0.5, 0.67, 0.27), 0.02) & (u > 0.33) & (u < 0.67)
         hoffa = self.box(0.22, 0.78, 0.44, 0.58, 0.19, 0.33) & ~tendon & ~femur & ~tibia & ~fcart
-        img[hoffa] = 0.56
-        img[acl | pcl | tendon] = 0.08
+        self.paint(hoffa, 0.56, 0.12, 0.85)
+        self.paint(acl | pcl | tendon, 0.08, 0.06, 0.08)
         lab[hoffa] = L["hoffa-synovitis"]
         lab[acl] = L["acl"]
         lab[pcl] = L["pcl"]
@@ -139,8 +155,10 @@ class Phantom:
         self.parts = dict(femur=femur, tibia=tibia_bone, patella=patella, fcart=fcart, tcart=tcart, pcart=pcart,
                           mm=mm, lm=lm, acl=acl, hoffa=hoffa, tendon=tendon)
         self._findings()
-        noise = rng.normal(0, 0.035, img.shape).astype(np.float32)
-        self.img = np.clip(np.abs(img + noise), 0, 1.2)
+        for name in ("img", "fs", "iw"):
+            a = getattr(self, name)
+            noise = rng.normal(0, 0.035, a.shape).astype(np.float32)
+            setattr(self, name, np.clip(np.abs(a + noise), 0, 1.2))
         return self
 
     # ---- findings
@@ -175,7 +193,8 @@ class Phantom:
             if size:
                 region = (lab == region_label) & bone
                 blob = self._blob(region, (bias,), {1: 3.4, 2: 5.2, 3: 7.4}[size])
-                img[blob] = 0.80 + 0.05 * rng.random()
+                r = 0.05 * rng.random()
+                self.paint(blob, 0.53 + r, 0.86 + r, 0.48)  # faint on DESS, bright when fat is suppressed
                 lesion = L.get(f"{key}_bml")
                 if lesion is not None:
                     lab[blob] = lesion
@@ -207,7 +226,7 @@ class Phantom:
                     order = np.argsort(dist.sum(1))[: max(1, int(len(idx) * frac))]
                     sel = np.zeros_like(region)
                     sel[tuple(idx[order].T)] = True
-                    img[sel] = 0.22 if depth else 0.55
+                    self.paint(sel, 0.22 if depth else 0.55, 0.88 if depth else 0.68, 0.75 if depth else 0.62)
                     lesion = L.get(f"{key}_cartilage_lesion")
                     if lesion is not None:
                         lab[sel] = lesion
@@ -226,8 +245,8 @@ class Phantom:
             if grade:
                 r = {1: 0.035, 2: 0.06, 3: 0.09}[grade]
                 bump = self.ell(cu, cv, cs, r * 1.6, r, r)
-                img[bump] = 0.46
-                img[ndimage.binary_dilation(bump) & ~bump] = 0.12
+                self.paint(bump, 0.46, 0.12, 0.80)
+                self.paint(ndimage.binary_dilation(bump) & ~bump, 0.12, 0.05, 0.10)
                 lesion = L.get(f"{key}_osteophyte")
                 if lesion is not None:
                     lab[bump] = lesion
@@ -237,38 +256,38 @@ class Phantom:
         if eff:
             thick = {1: 0.025, 2: 0.05, 3: 0.085}[eff]
             pouch = self.box(0.25, 0.75, 0.06, 0.28, 0.20, 0.20 + thick) & ~P["femur"] & ~P["patella"]
-            img[pouch] = 1.0
+            self.paint(pouch, 1.0, 1.0, 0.72)
             lab[pouch] = L["effusion-synovitis"]
         g["effusion-synovitis"] = {"grade": eff}
         hof = self._grade([0.5, 0.3, 0.15, 0.05])
         if hof:
             patch = P["hoffa"] & (ndimage.gaussian_filter(rng.random(img.shape), 2) > 0.5 - 0.02 * hof)
-            img[patch] = 0.56 + 0.12 * hof
+            self.paint(patch, 0.56 + 0.12 * hof, 0.22 + 0.18 * hof, 0.85 - 0.08 * hof)
         g["Hoffa-Synovitis"] = {"grade": hof}
         # ACL
         tear = int(rng.random() < 0.18)
         if tear:
             vv = self.v - self.dv
             gap = P["acl"] & (vv > 0.47) & (vv < 0.53)
-            img[gap] = 0.75
+            self.paint(gap, 0.75, 0.80, 0.60)
         g["ACL"] = {"Complete_Tear?": tear, "Associated_with_BML/cyst_at_site_of_insertion_or_origin?": 0, "ACL_Repair": 0}
         g["PCL"] = {"Complete_Tear?": 0, "Associated_with_BML/cyst_at_site_of_insertion_or_origin?": 0}
         pt = int(rng.random() < 0.2)
         if pt:
-            img[P["tendon"] & (rng.random(img.shape) < 0.6)] = 0.5
+            self.paint(P["tendon"] & (rng.random(img.shape) < 0.6), 0.5, 0.5, 0.45)
         g["Patellar_Tendon"] = {"Signal_abnormality": pt}
         # menisci: intrasubstance signal / tear lines
         for (sd, horn), m in self.horns.items():
             code = int(rng.choice([0, 1, 3, 5], p=[0.68, 0.16, 0.11, 0.05]))
             if code:
                 line = m & (np.abs((self.v - self.dv) - 0.548) < 0.006 + 0.002 * code)
-                img[line] = 0.55 + 0.05 * code
+                self.paint(line, 0.55 + 0.05 * code, 0.60 + 0.06 * code, 0.50 + 0.05 * code)
             g[f"{sd}_meniscus_{horn}_morphology"] = {"morphology": code}
         # periarticular: a popliteal cyst is drawn; pes anserine bursitis is random, nothing drawn
         cyst = int(rng.random() < 0.2)
         if cyst:
             c = self.ell(0.45, 0.50, 0.92, 0.12, 0.06, 0.04)
-            img[c] = 1.0
+            self.paint(c, 1.0, 1.0, 0.72)
         g["popliteal_cyst_presence"] = {"grade": cyst}
         # the control: its own random stream, so nothing drawn above can predict it
         control = np.random.default_rng([int(rng.integers(2**31)), 7919])
@@ -279,22 +298,44 @@ class Phantom:
 # ---------------------------------------------------------------- writing
 
 
-def _write_dicom_series(folder: Path, vol_canon: np.ndarray, side: str, spacing: float, meta: dict, is_label=False):
-    """Write a canonical (medial->lateral, sup->inf, ant->post) volume as a sagittal DICOM series."""
+def _write_dicom_series(folder: Path, vol_canon: np.ndarray, side: str, spacing: float, meta: dict, is_label=False,
+                        description: str = "SAG_3D_DESS", plane: str = "sag", slice_spacing: float | None = None,
+                        offset: float = 0.0):
+    """Write a canonical (medial->lateral, sup->inf, ant->post) volume as a DICOM series.
+
+    ``plane`` "sag": slices along the canonical first axis; "cor": along the last (anterior->posterior).
+    ``slice_spacing`` and ``offset`` (mm, added to every slice position) describe thick slices made by
+    averaging; the in-plane pixel spacing stays ``spacing``.
+    """
     import pydicom
     from pydicom.dataset import FileDataset, FileMetaDataset
     from pydicom.uid import ExplicitVRLittleEndian, MRImageStorage, generate_uid
 
     folder.mkdir(parents=True, exist_ok=True)
     D, H, W = vol_canon.shape
-    # DICOM slices run along +x (LPS, towards the patient's left). Medial is towards the left for a right knee.
-    slices = vol_canon[::-1] if side == "R" else vol_canon
-    if is_label:
-        pix = slices.astype(np.uint16)
+    step = slice_spacing or spacing
+    # x runs towards the patient's left (LPS). Medial is towards the left for a right knee.
+    lr = vol_canon[::-1] if side == "R" else vol_canon  # index along +x
+    pix_all = lr.astype(np.uint16) if is_label else np.clip(lr * 1500, 0, 4000).astype(np.uint16)
+    # the field of view in mm along each axis (thick-slice axes: n slices x step)
+    ext_x = D * (step if plane == "sag" else spacing)
+    ext_y = W * (step if plane == "cor" else spacing)
+    x0 = -ext_x / 2 if side == "L" else 40.0
+    y0, z0 = -ext_y / 2, H * spacing / 2
+    if plane == "sag":
+        n = D
+        frames = [pix_all[k] for k in range(n)]  # rows: sup->inf, cols: ant->post
+        iop = [0, 1, 0, 0, 0, -1]
+        ipp = lambda k: [x0 + k * step + offset, y0, z0]  # noqa: E731
+        rows, cols = H, W
     else:
-        pix = np.clip(slices * 1500, 0, 4000).astype(np.uint16)
-    x0 = -D * spacing / 2 if side == "L" else 40.0
-    for k in range(D):
+        n = W
+        frames = [pix_all[:, :, k].T for k in range(n)]  # rows: sup->inf, cols: +x
+        iop = [1, 0, 0, 0, 0, -1]
+        ipp = lambda k: [x0, y0 + k * step + offset, z0]  # noqa: E731
+        rows, cols = H, D
+    side_word = "RIGHT" if side == "R" else "LEFT"
+    for k in range(n):
         fm = FileMetaDataset()
         fm.MediaStorageSOPClassUID = MRImageStorage
         sop = generate_uid()
@@ -311,23 +352,38 @@ def _write_dicom_series(folder: Path, vol_canon: np.ndarray, side: str, spacing:
         ds.SeriesInstanceUID = meta["series_uid"]
         ds.FrameOfReferenceUID = meta["for_uid"]
         ds.SeriesNumber = int(meta["series"]) % 100000
-        ds.SeriesDescription = f"SAG_3D_DESS_{'RIGHT' if side == 'R' else 'LEFT'}"
+        ds.SeriesDescription = f"{description}_{side_word}"
         ds.Laterality = side
         ds.InstanceNumber = k + 1
-        ds.ImageOrientationPatient = [0, 1, 0, 0, 0, -1]
-        ds.ImagePositionPatient = [x0 + k * spacing, -W * spacing / 2, H * spacing / 2]
+        ds.ImageOrientationPatient = iop
+        ds.ImagePositionPatient = ipp(k)
         ds.PixelSpacing = [spacing, spacing]
-        ds.SliceThickness = spacing
-        ds.SpacingBetweenSlices = spacing
-        ds.Rows, ds.Columns = H, W
+        ds.SliceThickness = step
+        ds.SpacingBetweenSlices = step
+        ds.Rows, ds.Columns = rows, cols
         ds.SamplesPerPixel = 1
         ds.PhotometricInterpretation = "MONOCHROME2"
         ds.BitsAllocated = 16
         ds.BitsStored = 16
         ds.HighBit = 15
         ds.PixelRepresentation = 0
-        ds.PixelData = np.ascontiguousarray(pix[k]).tobytes()
+        ds.PixelData = np.ascontiguousarray(frames[k]).tobytes()
         ds.save_as(str(folder / f"{k + 1:03d}"), enforce_file_format=True)
+
+
+def _moved(vol: np.ndarray, rng: np.random.Generator, max_vox: float = 1.5, max_deg: float = 3.0) -> np.ndarray:
+    """The knee shifted and turned a little, as between two sequences of one session."""
+    out = ndimage.rotate(vol, rng.uniform(-max_deg, max_deg), axes=(1, 2), reshape=False, order=1, mode="nearest")
+    return ndimage.shift(out, rng.uniform(-max_vox, max_vox, 3), order=1, mode="nearest")
+
+
+def _thick(vol: np.ndarray, axis: int) -> np.ndarray:
+    """Average neighbouring pairs of slices along ``axis`` (2x thicker slices)."""
+    n = vol.shape[axis] // 2 * 2
+    v = np.take(vol, range(n), axis=axis)
+    shape = list(v.shape)
+    shape[axis : axis + 1] = [n // 2, 2]
+    return v.reshape(shape).mean(axis + 1)
 
 
 def make_dataset(out: Path, n: int = 48, seed: int = 0, D=48, H=96, W=96, spacing=1.4, log=print) -> Path:
@@ -358,9 +414,17 @@ def make_dataset(out: Path, n: int = 48, seed: int = 0, D=48, H=96, W=96, spacin
         ph = Phantom(np.random.default_rng(seed * 1000 + i), D, H, W).build()
         meta = {"patient_id": pid, "date": date, "series": series, "study_uid": generate_uid(),
                 "series_uid": generate_uid(), "for_uid": generate_uid()}
-        sdir = out / "OAI" / "00mDESS" / "0.C.2" / pid / date / series
-        _write_dicom_series(sdir, ph.img, side, spacing, meta)
-        # the mask, written through the same DICOM -> NIfTI path so it lines up with the image
+        study = out / "OAI" / "00mDESS" / "0.C.2" / pid / date
+        _write_dicom_series(study / series, ph.img, side, spacing, meta, description="SAG_3D_DESS")
+        # the other two series of the session: the knee has moved a little, and the slices are thicker
+        mrng = np.random.default_rng([seed, i, 31])
+        _write_dicom_series(study / str(int(series) + 1), _thick(_moved(ph.fs, mrng), 0), side, spacing,
+                            meta | {"series": str(int(series) + 1), "series_uid": generate_uid()},
+                            description="SAG_IW_TSE", plane="sag", slice_spacing=2 * spacing, offset=0.5 * spacing)
+        _write_dicom_series(study / str(int(series) + 2), _thick(_moved(ph.iw, mrng), 2), side, spacing,
+                            meta | {"series": str(int(series) + 2), "series_uid": generate_uid()},
+                            description="COR_IW_TSE", plane="cor", slice_spacing=2 * spacing, offset=0.5 * spacing)
+        # the mask, on the DESS grid, written through the same DICOM -> NIfTI path so it lines up with DESS
         tmp = out / "_mask_dicom" / pid
         _write_dicom_series(tmp, ph.lab, side, spacing, meta | {"series_uid": generate_uid()}, is_label=True)
         mask_name = f"knee_{i:03d}.nii.gz"

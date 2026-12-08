@@ -5,6 +5,10 @@ Architecture
 * 2.5D encoder: every ``slice_stride``-th sagittal slice is read with its two neighbours as a
   3-channel image by an ImageNet CNN (timm). Features at stride 8 and 16 are fused (FPN-style)
   and the slice maps stacked into a feature volume; a small 3-D block mixes neighbouring slices.
+* Several scans per knee (fat-suppressed sagittal, coronal, DESS; see series.py), already on one grid:
+  the same encoder reads each, a learned embedding tells it which scan it is, and at every location a
+  gate weighs the scans (softmax over the scans present), so a missing scan is simply left out. The
+  gate weights are reported: they show which scan a finding was read from.
 * The volume is brought back to stride 4 with the encoder's stride-4 features, so a cell is 4
   voxels (2.8 mm at 0.7 mm): fine enough to tell a subchondral lesion from the cartilage above it.
 * Segmentation head (stride 4): the region classes in :data:`regions.SEG_CLASSES`, trained on
@@ -51,10 +55,19 @@ class KneeMoaksNet(nn.Module):
             raise ValueError("no targets to model")
         self.stride = cfg.slice_stride
         C, E = cfg.width, cfg.embed
+        self.n_series = len(cfg.series)
         self.encoder, (c4, c8, c16) = _encoder(cfg.backbone, cfg.pretrained)
         self.lat4 = nn.Conv2d(c4, C // 2, 1)
         self.lat8 = nn.Conv2d(c8, C, 1)
         self.lat16 = nn.Conv2d(c16, C, 1)
+        # which scan is which, and how much each counts at each location
+        self.series_emb8 = nn.Parameter(torch.zeros(self.n_series, C))
+        self.series_emb4 = nn.Parameter(torch.zeros(self.n_series, C // 2))
+        self.gate8 = nn.Conv2d(C, 1, 1)
+        self.gate4 = nn.Conv2d(C // 2, 1, 1)
+        for g in (self.gate8, self.gate4):
+            nn.init.zeros_(g.weight)
+            nn.init.zeros_(g.bias)
         self.mix = nn.Sequential(
             nn.Conv3d(C, C, (3, 1, 1), padding=(1, 0, 0)),
             nn.GroupNorm(8, C),
@@ -121,31 +134,57 @@ class KneeMoaksNet(nn.Module):
     def feature_shape(self, D: int, H: int, W: int) -> tuple[int, int, int]:
         return (math.ceil(D / self.stride), H // 8, W // 8)
 
-    def _features(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Fine features (B, C/2, D', H/4, W/4) and segmentation logits (B, n_seg, D', H/4, W/4)."""
-        B, D, H, W = x.shape
-        x = x.float() / 255.0
-        x = (x - 0.45) / 0.25
+    @staticmethod
+    def _fuse(f: torch.Tensor, gate: nn.Module, emb: torch.Tensor, pres: torch.Tensor):
+        """f: (B, S, D', C, h, w) per-scan features -> (B, D', C, h, w) and the weights (B, S, D', h, w)."""
+        B, S, Dp, C, h, w = f.shape
+        f = f + emb.view(1, S, 1, C, 1, 1)
+        g = gate(f.flatten(0, 2)).view(B, S, Dp, 1, h, w).float()
+        g = g.masked_fill(~pres.view(B, S, 1, 1, 1, 1), -1e4)
+        wts = g.softmax(1).to(f.dtype)
+        return (wts * f).sum(1), wts.squeeze(3)
+
+    def _features(self, x: torch.Tensor, present: torch.Tensor):
+        """Fine features (B, C/2, D', H/4, W/4), segmentation logits (B, n_seg, D', H/4, W/4) and the
+        per-scan weights at stride 8 (B, S, D', H/8, W/8)."""
+        B, S, D, H, W = x.shape
+        keep = torch.nonzero(present.any(0)).flatten()  # scans present in at least one knee of the batch
+        xk, pk = x[:, keep], present[:, keep]
+        Sk = len(keep)
+        xk = (xk.float() / 255.0 - 0.45) / 0.25
         centres = torch.arange(0, D, self.stride, device=x.device)
         idx = torch.stack([centres - 1, centres, centres + 1], 1).clamp(0, D - 1)
-        xs = x[:, idx]  # B, D', 3, H, W
-        Dp = xs.shape[1]
-        f4, f8, f16 = self.encoder(xs.flatten(0, 1))
+        xs = xk[:, :, idx]  # B, S', D', 3, H, W
+        Dp = xs.shape[2]
+        f4, f8, f16 = self.encoder(xs.flatten(0, 2))
         f = self.lat8(f8) + F.interpolate(self.lat16(f16), size=f8.shape[-2:], mode="bilinear", align_corners=False)
         h, w = f.shape[-2:]
-        f = f.view(B, Dp, -1, h, w).permute(0, 2, 1, 3, 4).contiguous()
+        f, w8 = self._fuse(f.view(B, Sk, Dp, -1, h, w), self.gate8, self.series_emb8[keep], pk)
+        f = f.permute(0, 2, 1, 3, 4).contiguous()  # B, C, D', h, w
         f = f + self.mix(f)
         fm = f.permute(0, 2, 1, 3, 4).flatten(0, 1)
-        s4 = torch.cat([F.interpolate(fm, size=f4.shape[-2:], mode="bilinear", align_corners=False), self.lat4(f4)], 1)
+        l4 = self.lat4(f4)
+        l4, _ = self._fuse(l4.view(B, Sk, Dp, *l4.shape[1:]), self.gate4, self.series_emb4[keep], pk)
+        l4 = l4.flatten(0, 1)
+        s4 = torch.cat([F.interpolate(fm, size=l4.shape[-2:], mode="bilinear", align_corners=False), l4], 1)
         u = self.seg_up(s4)
         seg = self.seg_head(u)
         seg = seg.view(B, Dp, -1, *seg.shape[-2:]).permute(0, 2, 1, 3, 4)
         u = u.view(B, Dp, -1, *u.shape[-2:]).permute(0, 2, 1, 3, 4)
-        return u, seg
+        weights = torch.zeros(B, S, Dp, h, w, device=x.device, dtype=w8.dtype)
+        weights[:, keep] = w8
+        return u, seg, weights
 
-    def forward(self, x: torch.Tensor, regions_onehot: torch.Tensor | None = None, return_maps: bool = False):
-        """x: (B, D, H, W) uint8. regions_onehot: (B, n_seg, D', H/4, W/4) true regions to pool over."""
-        f, seg_logits = self._features(x)
+    def forward(self, x: torch.Tensor, present: torch.Tensor | None = None, regions_onehot: torch.Tensor | None = None,
+                return_maps: bool = False):
+        """x: (B, S, D, H, W) uint8 scans on one grid (or (B, D, H, W) for one scan); present: (B, S) bool.
+        regions_onehot: (B, n_seg, D', H/4, W/4) true regions to pool over."""
+        if x.dim() == 4:
+            x = x.unsqueeze(1)
+        if present is None:
+            present = torch.ones(x.shape[:2], dtype=torch.bool, device=x.device)
+        present = present.to(x.device).bool()
+        f, seg_logits, series_w = self._features(x, present)
         probs = seg_logits.float().softmax(1)
         rp = regions_onehot if regions_onehot is not None else probs.detach()
 
@@ -177,6 +216,7 @@ class KneeMoaksNet(nn.Module):
         if return_maps:
             out["attention"] = att.view(B, -1, Dp, h, w)
             out["seg_probs"] = probs
+            out["series_weights"] = series_w.float()
         return out
 
 
@@ -204,6 +244,9 @@ def load_checkpoint(path: Path, device="cpu") -> tuple[KneeMoaksNet, Config, lis
     cfg.pretrained = False  # the weights come from the checkpoint
     targets = [Target.from_dict(d) for d in ck["targets"]]
     model = KneeMoaksNet(cfg, targets)
-    model.load_state_dict(ck["state_dict"])
+    missing, unexpected = model.load_state_dict(ck["state_dict"], strict=False)
+    new_parts = ("series_emb", "gate")  # added with multi-scan input; older one-scan checkpoints lack them
+    if unexpected or any(not k.startswith(new_parts) for k in missing):
+        raise RuntimeError(f"checkpoint does not match the model: missing {missing}, unexpected {unexpected}")
     model.to(device).eval()
     return model, cfg, targets, ck.get("extra", {})

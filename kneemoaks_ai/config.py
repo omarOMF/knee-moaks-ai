@@ -13,6 +13,10 @@ class Config:
     # standardized volume
     spacing_mm: float = 0.7
     shape: list[int] = field(default_factory=lambda: [160, 192, 192])  # slices (medial->lateral), SI, AP
+    # scans read per knee (see series.py); the first one present defines the grid
+    series: list[str] = field(default_factory=lambda: ["sag_3d"])
+    register: bool = True  # rigidly line up each scan with the reference scan
+    series_dropout: float = 0.15  # in training, the chance of hiding each scan (at least one stays)
     # labels
     min_abnormal: int = 10  # targets with fewer abnormal training labels are not modeled
     # model

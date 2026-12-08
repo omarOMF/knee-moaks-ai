@@ -1,4 +1,5 @@
 # 12-16 GB GPU, or a first quick run: coarser grid, lighter backbone.
+series: [sag_fs, cor, sag_3d]
 spacing_mm: 0.8
 shape: [144, 160, 160]
 backbone: resnet18

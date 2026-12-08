@@ -1,4 +1,5 @@
-"""The whole pipeline on synthetic knees: DICOM -> cache -> train -> evaluate -> predict -> report."""
+"""The whole pipeline on synthetic knees: DICOM (three series per knee) -> registered cache -> train ->
+evaluate -> predict -> moaks.json / moaks.csv / report."""
 
 import csv
 import json
@@ -29,6 +30,7 @@ def run(tmp_path_factory):
     cfg.spacing_mm, cfg.shape = 1.4, [48, 96, 96]
     cfg.backbone, cfg.pretrained, cfg.width, cfg.embed = "resnet18", False, 32, 48
     cfg.epochs, cfg.batch_size, cfg.workers, cfg.amp, cfg.min_abnormal = 2, 2, 0, False, 2
+    cfg.series = ["sag_fs", "cor", "sag_3d"]
     data = make_dataset(out / "syn", n=18, seed=3, log=lambda *_: None)
     manifest = prepare(Sources(data, out / "syn" / "OAI", None, None), cfg, out / "work", workers=1, log=lambda *_: None)
     ckpt = train(out / "work", cfg, out / "run", device="cpu", log=lambda *_: None)
@@ -38,13 +40,21 @@ def run(tmp_path_factory):
 def test_prepare_aligns_masks_with_images(run):
     out, _, _, manifest, _ = run
     assert (manifest.status == "ok").all()
+    assert (manifest.scans == "sag_fs,cor,sag_3d").all()
     for f in manifest.file:
         z = np.load(f)
-        img, seg = z["image"], z["seg"]
-        assert img.shape == seg.shape == (48, 96, 96)
-        cart = img[seg == regions.SEG_INDEX["tibia_cartilage"]].mean()
-        men = img[seg == regions.SEG_INDEX["medial_meniscus"]].mean()
-        assert cart > men + 60, "cartilage should be bright and menisci dark where the mask says they are"
+        imgs, seg = z["images"], z["seg"]
+        assert imgs.shape == (3, 48, 96, 96) and seg.shape == (48, 96, 96) and z["present"].all()
+        # the mask was drawn on DESS; after registration it must fit the fat-suppressed scan (the grid) too.
+        # Cartilage is brighter than marrow on both; medians, so lesions drawn into the marrow don't decide it.
+        marrow_t = np.isin(seg, [regions.SEG_INDEX[f"tibia_medial_{p}"] for p in ("anterior", "central", "posterior")])
+        for k in (0, 2):
+            img = imgs[k]
+            cart = np.median(img[seg == regions.SEG_INDEX["tibia_cartilage"]])
+            assert cart > np.median(img[marrow_t]) + 40, "cartilage should lie where the mask says it does"
+        # marrow is dark on the fat-suppressed scan and bright on the coronal one
+        marrow = seg == regions.SEG_INDEX["medial_central_femur"]
+        assert imgs[1][marrow].mean() > imgs[0][marrow].mean() + 60
         # medial always at low slice index, whichever knee it is
         med = np.argwhere(seg == regions.SEG_INDEX["medial_central_femur"])[:, 0].mean()
         lat = np.argwhere(seg == regions.SEG_INDEX["lateral_central_femur"])[:, 0].mean()
@@ -60,21 +70,53 @@ def test_evaluate_writes_tables(run):
     assert (out / "run" / "eval_test" / "roc_by_category.png").stat().st_size > 1000
 
 
-def test_predict_from_dicom_writes_report_and_plugin_csv(run):
+def test_evaluate_compares_with_readers(run):
+    out, _, _, _, ckpt = run
+    res = evaluate(out / "work", ckpt, out / "run" / "eval_val", split="val", device="cpu", n_boot=10, log=lambda *_: None)
+    feats = {(r["feature"], r["where"]) for r in res["readers"]}
+    assert ("BML size", "femoral") in feats and ("Effusion-synovitis", "") in feats
+    assert "Reader vs reader" in (out / "run" / "eval_val" / "summary.md").read_text()
+
+
+def test_predict_from_dicom_writes_viewer_independent_outputs(run):
     out, data, _, _, ckpt = run
     row = pd.read_csv(data / "split_files" / "test_split.csv", dtype=str).iloc[0]
-    study = out / "syn" / "OAI"  # a whole folder tree: predict must find the DESS series itself
+    study = out / "syn" / "OAI"  # a whole folder tree: predict must find the three series itself
     pred = predict(ckpt, study / "00mDESS" / "0.C.2" / row.patient_id, device="cpu")
     assert pred.study["knee_side"] == ("Right" if row.knee_side == "1" else "Left")
+    assert set(pred.volumes) == {"sag_fs", "cor", "sag_3d"}
     assert pred.attention.shape[0] == len(pred.targets)
     files = write_outputs(pred, out / "report")
+    doc = json.loads(files["json"].read_text())
+    assert doc["format"] == "kneemoaks-ai/moaks-v1" and len(doc["items"]) == len(pred.targets)
+    it = doc["items"][0]
+    assert {"grade", "probabilities", "peak_mm", "relied_on", "subregion"} <= set(it)
+    assert abs(sum(it["relied_on"].values()) - 1) < 0.01 and set(it["relied_on"]) <= {"sag_fs", "cor", "sag_3d"}
+    flat = pd.read_csv(files["csv"])
+    assert set(flat.target) == {t.name for t in pred.targets} and "peak_lps_x" in flat
     html = files["report"].read_text()
     assert html.startswith("<!DOCTYPE html>") and '"targets":[' in html and "/*__DATA__*/null" not in html
-    with open(files["plugin_csv"], encoding="utf-8-sig") as fh:
+    data_js = json.loads(html.split("const DATA = ", 1)[1].split(";\nconst GRADE", 1)[0])
+    assert data_js["dims"] == [48, 96, 96] and [s["role"] for s in data_js["scans"]] == ["sag_fs", "cor", "sag_3d"]
+    assert data_js["moaks"]["format"] == "kneemoaks-ai/moaks-v1"
+    # the Weasis plugin's CSV is one export among others
+    with open(files["weasis"], encoding="utf-8-sig") as fh:
         rows = list(csv.DictReader(fh))
     assert rows and list(rows[0].keys()) == PLUGIN_LONG_COLUMNS
     assert {r["reader"] for r in rows} == {"AI"}
     assert all(r["value"] != "" or r["item_id"].startswith("men.") for r in rows)
-    preds = pd.read_csv(files["predictions"])
-    assert set(preds.target) == {t.name for t in pred.targets}
-    assert json.loads(html.split("const DATA = ", 1)[1].split(";\nconst GRADE", 1)[0])["dims"] == [48, 96, 96]
+
+
+def test_predict_without_dess(run, tmp_path):
+    """Clinical studies usually have no DESS: the model reads what is there."""
+    import shutil
+
+    out, data, _, _, ckpt = run
+    row = pd.read_csv(data / "split_files" / "test_split.csv", dtype=str).iloc[0]
+    src = out / "syn" / "OAI" / "00mDESS" / "0.C.2" / row.patient_id / row.study_folder
+    for d in src.iterdir():
+        if d.name != row.series_folder:  # everything but the DESS series
+            shutil.copytree(d, tmp_path / d.name)
+    pred = predict(ckpt, tmp_path, device="cpu")
+    assert set(pred.volumes) == {"sag_fs", "cor"}
+    assert np.isfinite(pred.probs).all()

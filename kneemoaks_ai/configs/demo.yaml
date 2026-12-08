@@ -1,4 +1,5 @@
 # Synthetic demo: small volumes and a small network trained from scratch, so it runs on a laptop CPU.
+series: [sag_fs, sag_3d]   # synthetic knees: fat-suppressed and DESS
 spacing_mm: 1.4
 shape: [48, 96, 96]
 backbone: resnet18

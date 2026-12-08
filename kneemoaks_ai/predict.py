@@ -1,4 +1,10 @@
-"""Score one knee MRI with a trained model."""
+"""Score one knee MRI with a trained model, and write the result in formats any viewer can use.
+
+Outputs (see :func:`write_outputs`): ``moaks.json`` (every MOAKS item with its grade, probabilities and
+the scanner position where the model looked), ``moaks.csv`` (the same, one row per item), ``report.html``
+(a self-contained interactive report) and, under ``exports/``, adapters for particular viewers (now the
+Weasis plugin's CSV). Nothing in the model depends on a viewer.
+"""
 
 from __future__ import annotations
 
@@ -11,7 +17,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from . import imaging, regions
+from . import imaging, regions, series
 from .labels import Target
 from .model import load_checkpoint
 from .train import pick_device
@@ -21,7 +27,7 @@ from .train import pick_device
 class Prediction:
     study: dict
     geometry: imaging.Geometry
-    volume: np.ndarray  # (D, H, W) uint8, standardized
+    volume: np.ndarray  # (D, H, W) uint8, standardized: the reference scan
     regions: np.ndarray  # (D, H, W) uint8 seg class per voxel
     targets: list[Target]
     probs: np.ndarray  # (T, K)
@@ -29,6 +35,10 @@ class Prediction:
     stride: int
     thresholds: dict[str, float] = field(default_factory=dict)
     model_info: dict = field(default_factory=dict)
+    volumes: dict[str, np.ndarray] = field(default_factory=dict)  # role -> (D, H, W) uint8, every scan read
+    series_weights: np.ndarray | None = None  # (S, D', h8, w8): how much each scan counted, per location
+    roles: list[str] = field(default_factory=list)
+    scans: dict[str, dict] = field(default_factory=dict)  # role -> description, registration
 
     @property
     def grades(self) -> np.ndarray:
@@ -47,6 +57,25 @@ class Prediction:
     def flagged(self, i: int) -> bool:
         t = self.targets[i]
         return bool(self.p_abnormal[i] >= self.thresholds.get(t.name, 0.5))
+
+    def relied_on(self, i: int) -> dict[str, float]:
+        """How much each scan counted where target i's attention peaked (shares summing to 1)."""
+        if self.series_weights is None or not self.roles:
+            return {}
+        a = self.attention[i].astype(np.float32)
+        dp, hc, wc = np.unravel_index(int(np.argmax(a)), a.shape)
+        sw = self.series_weights
+        h8 = min(sw.shape[2] - 1, hc * sw.shape[2] // a.shape[1])
+        w8 = min(sw.shape[3] - 1, wc * sw.shape[3] // a.shape[2])
+        v = sw[:, min(dp, sw.shape[1] - 1), h8, w8].astype(np.float64)
+        v = v / max(v.sum(), 1e-9)
+        return {r: round(float(x), 3) for r, x in zip(self.roles, v) if x > 0}
+
+    def peak_mm(self, i: int) -> dict:
+        """Target i's attention peak in scanner coordinates (RAS and DICOM's LPS, millimetres)."""
+        d, h, w = self.peak(i)
+        ras = self.geometry.affine @ np.array([d, h, w, 1.0])
+        return {"ras": [round(float(v), 1) for v in ras[:3]], "lps": [round(float(-ras[0]), 1), round(float(-ras[1]), 1), round(float(ras[2]), 1)]}
 
     def peak(self, i: int) -> tuple[int, int, int]:
         """Voxel (d, h, w) where target i's attention is highest."""
@@ -71,8 +100,12 @@ def _study_info(ds, series_dir: Path | None) -> dict:
     }
 
 
-def resolve_input(path: Path, side: str | None, prefer=("DESS",)) -> tuple[Path, str, dict, Path | None]:
-    """(NIfTI file, side, study info, DICOM series folder) for a DICOM folder or NIfTI file."""
+def resolve_inputs(path: Path, side: str | None, roles: list[str], log=None) -> tuple[dict[str, Path], str, dict, dict]:
+    """(role -> NIfTI file, side, study info, role -> series description) for a DICOM folder or a NIfTI file.
+
+    In a DICOM folder every series is looked at; OAI series are recognised by name, clinical ones by plane
+    and description (see series.py). A NIfTI file is read as the first role of the model.
+    """
     path = Path(path)
     if path.is_file() and path.name.endswith((".nii", ".nii.gz")):
         if side is None:
@@ -80,43 +113,64 @@ def resolve_input(path: Path, side: str | None, prefer=("DESS",)) -> tuple[Path,
             if not m:
                 raise ValueError("give the knee side (--side R or L) for a NIfTI input")
             side = imaging.side_code(m.group(1))
-        return path, imaging.side_code(side), {"source": str(path)}, None
+        return {roles[0]: path}, imaging.side_code(side), {"source": str(path)}, {roles[0]: path.name}
     if not path.is_dir():
         raise FileNotFoundError(path)
     found = imaging.scan_dicom(path)
-    dess = [x for x in found if any(p.upper() in x["description"].upper() for p in prefer)]
-    chosen = imaging.best_series(dess or found)
-    if chosen is None:
+    if not found:
         raise FileNotFoundError(f"no DICOM image series under {path}")
-    series, ds = chosen["path"], chosen["header"]
-    s = side or imaging.side_from_header(ds)
+    s = imaging.side_code(side) if side else None
     if s is None:
-        raise ValueError("could not tell the knee side from the DICOM header; give --side R or L")
-    tmp = Path(tempfile.mkdtemp(prefix="kneemoaks_")) / "volume.nii.gz"
-    nifti = imaging.series_to_nifti(chosen, tmp)
-    return nifti, imaging.side_code(s), _study_info(ds, series), series
+        sides = {x["side"] for x in found if x["side"]}
+        s = sides.pop() if len(sides) == 1 else None
+    picked = series.assign(found, roles, s)
+    if not picked:
+        best = imaging.best_series(found)
+        picked = {roles[0]: best}
+        if log:
+            log(f"No scan matched {roles} by name; reading '{best['description']}' as {roles[0]}")
+    ref = picked[next(r for r in roles if r in picked)]
+    s = s or imaging.side_from_header(ref["header"])
+    if s is None:
+        raise ValueError("could not tell the knee side from the DICOM headers; give --side R or L")
+    tmp = Path(tempfile.mkdtemp(prefix="kneemoaks_"))
+    files = {r: imaging.series_to_nifti(x, tmp / f"{r}.nii.gz") for r, x in picked.items()}
+    info = _study_info(ref["header"], ref["path"])
+    info["series_description"] = " + ".join(picked[r]["description"] for r in roles if r in picked)
+    return files, imaging.side_code(s), info, {r: x["description"] for r, x in picked.items()}
+
+
+def resolve_input(path: Path, side: str | None, prefer=("DESS",)) -> tuple[Path, str, dict, Path | None]:
+    """One scan only (kept for the atlas and older callers): (NIfTI file, side, study info, DICOM series folder)."""
+    files, s, info, _ = resolve_inputs(path, side, ["sag_3d", "sag_fs", "cor"])
+    f = next(iter(files.values()))
+    return f, s, info, None
 
 
 @torch.no_grad()
-def predict(checkpoint: Path, input_path: Path, side: str | None = None, device: str | None = None) -> Prediction:
+def predict(checkpoint: Path, input_path: Path, side: str | None = None, device: str | None = None, log=None) -> Prediction:
     dev = pick_device(device)
     model, cfg, targets, extra = load_checkpoint(checkpoint, dev)
-    nifti, s, info, _ = resolve_input(Path(input_path), side)
-    vol, _, geo = imaging.standardize(nifti, s, cfg.spacing_mm, tuple(cfg.shape))
+    files, s, info, descs = resolve_inputs(Path(input_path), side, list(cfg.series), log=log)
+    images, present, _, geo, reg = imaging.build_volumes(files, list(cfg.series), s, cfg.spacing_mm, tuple(cfg.shape),
+                                                         register=cfg.register, log=log)
     info["knee_side"] = "Right" if s == "R" else "Left"
-    x = torch.from_numpy(vol).unsqueeze(0).to(dev)
-    out = model(x, return_maps=True)
+    x = torch.from_numpy(images).unsqueeze(0).to(dev)
+    pres = torch.from_numpy(present).unsqueeze(0).to(dev)
+    out = model(x, pres, return_maps=True)
     probs = out["logits"].float().softmax(-1)[0].cpu().numpy()
     att = out["attention"][0].float()
     att = att / att.flatten(1).amax(1).clamp_min(1e-12).view(-1, 1, 1, 1)
     sp = out["seg_probs"].float()
-    D, H, W = vol.shape
+    D, H, W = images.shape[1:]
     full = F.interpolate(sp, size=(D, H, W), mode="trilinear", align_corners=False)
     seg = full.argmax(1)[0].to(torch.uint8).cpu().numpy()
+    roles = list(cfg.series)
+    ref = next(i for i, p in enumerate(present) if p)
     return Prediction(
         study=info,
         geometry=geo,
-        volume=vol,
+        volume=images[ref],
         regions=seg,
         targets=model.targets,
         probs=probs,
@@ -124,7 +178,11 @@ def predict(checkpoint: Path, input_path: Path, side: str | None = None, device:
         stride=cfg.slice_stride,
         thresholds=extra.get("thresholds", {}),
         model_info={"backbone": cfg.backbone, "epoch": extra.get("epoch"), "val": extra.get("val"),
-                    "checkpoint": str(checkpoint)},
+                    "checkpoint": str(checkpoint), "scans_read": [r for r, p in zip(roles, present) if p]},
+        volumes={r: images[i] for i, r in enumerate(roles) if present[i]},
+        series_weights=out["series_weights"][0].cpu().numpy().astype(np.float16),
+        roles=roles,
+        scans={r: {"description": descs.get(r, ""), "registration": reg.get(r)} for r in roles if r in descs},
     )
 
 
@@ -138,10 +196,16 @@ def reference_read(work: Path, study: str) -> Prediction:
 
     manifest, targets, y = load_prepared(Path(work))
     row = manifest.iloc[int(study)] if str(study).isdigit() else manifest[manifest.study_id == study].iloc[0]
+    from .config import Config
+    from .data import load_cached
+
     z = np.load(row["file"])
-    vol, seg = z["image"], z["seg"]
-    if seg.size == 0:
+    roles = [str(r) for r in z["roles"]] if "roles" in z else ["sag_3d"]
+    imgs, present, seg = load_cached(row["file"], len(roles))
+    if seg is None:
         raise ValueError(f"{row['study_id']} has no region mask")
+    vol = imgs[int(np.argmax(present))]
+    volumes = {r: imgs[i] for i, r in enumerate(roles) if present[i]}
     geo = imaging.Geometry.from_dict(json.loads(str(z["geometry"])))
     modeled = [t for t in targets if t.modeled]
     yv = y.loc[row["study_id"]] if row["study_id"] in y.index else None
@@ -163,9 +227,9 @@ def reference_read(work: Path, study: str) -> Prediction:
     side = "Right" if geo.side == "R" else "Left"
     return Prediction(
         study={"patient_id": str(row["patient_id"]), "study_date": str(row.get("study_folder", "")),
-               "series_description": f"OAI {row.get('time', '')} DESS · reference read", "knee_side": side},
+               "series_description": f"OAI {row.get('time', '')} · reference read", "knee_side": side},
         geometry=geo, volume=vol, regions=seg_show, targets=keep, probs=probs, attention=att, stride=stride,
-        thresholds={}, model_info={"backbone": "OAI readers", "epoch": None},
+        thresholds={}, model_info={"backbone": "OAI readers", "epoch": None}, volumes=volumes, roles=roles,
     )
 
 
@@ -217,9 +281,38 @@ def plugin_rows(pred: Prediction, reader: str = "AI") -> list[dict]:
     return rows
 
 
+def moaks_items(pred: Prediction) -> list[dict]:
+    """Every MOAKS item of a prediction, viewer-independent: what it is, the grade, and where the model looked."""
+    items = []
+    for i, t in enumerate(pred.targets):
+        pf = regions.plugin_field(t.region_key, t.field)
+        items.append({
+            "target": t.name,
+            "label": t.label,
+            "category": t.category,
+            "structure": t.structure,
+            "subregion": regions.subregion_code(t.region_key) or "",
+            "moaks_region": t.region_key,
+            "moaks_field": t.field,
+            "moaks_item": pf.item_id if pf else "",
+            "grade": int(pred.grades[i]),
+            "n_grades": t.n_classes,
+            "p_abnormal": round(float(pred.p_abnormal[i]), 4),
+            "probabilities": [round(float(x), 4) for x in pred.probs[i, : t.n_classes]],
+            "flagged": pred.flagged(i),
+            "threshold": round(float(pred.thresholds.get(t.name, 0.5)), 4),
+            "peak_voxel": [int(v) for v in pred.peak(i)],
+            "peak_mm": pred.peak_mm(i),
+            "relied_on": pred.relied_on(i),
+        })
+    return items
+
+
 def write_outputs(pred: Prediction, out_dir: Path, eval_summary: dict | None = None, title_note: str = "") -> dict:
-    """report.html, predictions.csv, knee_moaks_long.csv (plugin layout)."""
+    """moaks.json, moaks.csv and report.html; viewer adapters under exports/."""
     import csv
+    import json
+    from datetime import datetime
 
     import pandas as pd
 
@@ -227,24 +320,35 @@ def write_outputs(pred: Prediction, out_dir: Path, eval_summary: dict | None = N
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    rows = []
-    for i, t in enumerate(pred.targets):
-        rows.append({
-            "target": t.name,
-            "label": t.label,
-            "category": t.category,
-            "structure": t.structure,
-            "predicted_grade": int(pred.grades[i]),
-            "p_abnormal": round(float(pred.p_abnormal[i]), 4),
-            "flagged_abnormal": pred.flagged(i),
-            **{f"p_grade_{k}": round(float(pred.probs[i, k]), 4) for k in range(t.n_classes)},
-        })
-    pd.DataFrame(rows).to_csv(out_dir / "predictions.csv", index=False)
+    items = moaks_items(pred)
+    doc = {
+        "format": "kneemoaks-ai/moaks-v1",
+        "created": datetime.now().isoformat(timespec="seconds"),
+        "study": pred.study,
+        "model": {k: v for k, v in pred.model_info.items() if k != "val"},
+        "scans": pred.scans,
+        "coordinates": "peak_mm.lps is DICOM patient coordinates (mm); peak_voxel is (sagittal slice, row, column) "
+                       "of the standardized grid, left knees mirrored",
+        "items": items,
+    }
+    (out_dir / "moaks.json").write_text(json.dumps(doc, indent=1, default=str))
+    flat = []
+    for it in items:
+        row = {k: v for k, v in it.items() if k not in ("probabilities", "peak_voxel", "peak_mm", "relied_on")}
+        row.update({f"p_grade_{k}": p for k, p in enumerate(it["probabilities"])})
+        row.update({"peak_lps_x": it["peak_mm"]["lps"][0], "peak_lps_y": it["peak_mm"]["lps"][1], "peak_lps_z": it["peak_mm"]["lps"][2]})
+        row["relied_on"] = " ".join(f"{r}:{v:.2f}" for r, v in it["relied_on"].items())
+        flat.append(row)
+    pd.DataFrame(flat).to_csv(out_dir / "moaks.csv", index=False)
+    files = {"json": out_dir / "moaks.json", "csv": out_dir / "moaks.csv"}
     prow = plugin_rows(pred)
     if prow:
-        with open(out_dir / "knee_moaks_long.csv", "w", newline="", encoding="utf-8-sig") as fh:
+        (out_dir / "exports").mkdir(exist_ok=True)
+        f = out_dir / "exports" / "weasis_knee_moaks_long.csv"
+        with open(f, "w", newline="", encoding="utf-8-sig") as fh:
             w = csv.DictWriter(fh, fieldnames=list(prow[0].keys()))
             w.writeheader()
             w.writerows(prow)
-    report = write_report(pred, out_dir / "report.html", eval_summary=eval_summary, note=title_note)
-    return {"report": report, "predictions": out_dir / "predictions.csv", "plugin_csv": out_dir / "knee_moaks_long.csv"}
+        files["weasis"] = f
+    files["report"] = write_report(pred, out_dir / "report.html", eval_summary=eval_summary, note=title_note, moaks_doc=doc)
+    return files

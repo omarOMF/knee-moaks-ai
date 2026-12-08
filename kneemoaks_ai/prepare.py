@@ -1,4 +1,9 @@
-"""Build the training cache: one standardized volume + region mask + targets per scan."""
+"""Build the training cache: per knee, its scans on one standardized grid + region mask + targets.
+
+3DReasonKnee lists one DESS series per knee, with its mask and MOAKS grades. The other scans the
+model reads (see series.py) are found in the same OAI study by their series descriptions, put on the
+grid of the reference scan, and registered to it; the mask follows the DESS scan's transform.
+"""
 
 from __future__ import annotations
 
@@ -11,7 +16,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from . import imaging, labels, regions
+from . import imaging, labels, regions, series
 from .config import Config
 
 
@@ -98,31 +103,49 @@ def _mask_path(row: dict, masks: dict[str, Path]) -> Path | None:
     return masks.get(Path(lf).name)
 
 
+def _to_nifti(folder: Path, dest: Path) -> Path:
+    return imaging.series_to_nifti({"path": Path(folder), "files": imaging.dicom_files(Path(folder)), "uid": ""}, dest)
+
+
 def _prepare_one(args) -> dict:
-    row, nifti, series, mask, cfg, out_dir = args
+    row, nifti, dess, others, mask, cfg, out_dir = args
     sid = row["study_id"]
     out = out_dir / "cache" / (sid.replace("/", "__") + ".npz")
     try:
         if out.exists():
             return {"study_id": sid, "status": "cached", "file": str(out)}
-        image = nifti
-        if image is None and series is not None:
-            dest = out_dir / "nifti" / str(row["patient_id"]) / str(row["time"]) / f"{_stem(row)}.nii.gz"
-            image = imaging.dicom_to_nifti(series, dest)
-        if image is None:
+        base = out_dir / "nifti" / str(row["patient_id"]) / str(row["time"])
+        files: dict[str, Path] = {}
+        if nifti is not None:
+            files["sag_3d"] = nifti
+        elif dess is not None:
+            files["sag_3d"] = imaging.dicom_to_nifti(dess, base / f"{_stem(row)}.nii.gz")
+        for role, folder in (others or {}).items():
+            if role in cfg.series and role not in files:
+                files[role] = _to_nifti(folder, base / f"{_stem(row)}_{role}.nii.gz")
+        roles = list(cfg.series)
+        if mask is not None and "sag_3d" in files and "sag_3d" not in roles:
+            roles.append("sag_3d")  # read only to carry the mask across
+        if not any(r in files for r in cfg.series):
             return {"study_id": sid, "status": "image not found"}
         side = imaging.side_code(row["knee_side"])
-        vol, seg, geo = imaging.standardize(
-            image, side, cfg.spacing_mm, tuple(cfg.shape), mask_file=mask, lut=regions.mask_lut()
+        images, present, seg, geo, reg = imaging.build_volumes(
+            files, roles, side, cfg.spacing_mm, tuple(cfg.shape), mask_file=mask, lut=regions.mask_lut(),
+            register=cfg.register,
         )
+        images, present = images[: len(cfg.series)], present[: len(cfg.series)]
         out.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(
             out,
-            image=vol,
+            images=images,
+            present=present,
+            roles=np.array(cfg.series),
             seg=seg if seg is not None else np.zeros(0, np.uint8),
             geometry=json.dumps(geo.to_dict()),
+            registration=json.dumps(reg),
         )
-        return {"study_id": sid, "status": "ok" if seg is not None else "ok (no mask)", "file": str(out)}
+        have = ",".join(r for r, p in zip(cfg.series, present) if p)
+        return {"study_id": sid, "status": "ok" if seg is not None else "ok (no mask)", "file": str(out), "scans": have}
     except Exception as e:  # noqa: BLE001 - report and carry on with the other scans
         return {"study_id": sid, "status": f"error: {e}", "trace": traceback.format_exc(limit=3)}
 
@@ -159,11 +182,17 @@ def prepare(src: Sources, cfg: Config, out_dir: Path, workers: int = 4, limit: i
     masks = _index_files(masks_dir)
     if masks_dir is not None:
         log(f"  {len(masks)} mask files")
+    role_index = None
+    if src.oai_images and any(r != "sag_3d" for r in cfg.series):
+        log(f"Finding the other scans ({', '.join(r for r in cfg.series if r != 'sag_3d')}) by series description…")
+        role_index = series.index_oai_headers(Path(src.oai_images), log=log)
     jobs = []
     for r in studies.to_dict("records"):
         key = (str(r["patient_id"]), str(r["study_folder"]), str(r["series_folder"]))
-        series = series_index.get(key) if series_index else None
-        jobs.append((r, _nifti_path(r, src), series, _mask_path(r, masks), cfg, out_dir))
+        dess = series_index.get(key) if series_index else None
+        others = (series.oai_roles_for(role_index, r["patient_id"], r["study_folder"], imaging.side_code(r["knee_side"]))
+                  if role_index else {})
+        jobs.append((r, _nifti_path(r, src), dess, others, _mask_path(r, masks), cfg, out_dir))
     results = []
     if workers <= 1:
         for i, j in enumerate(jobs, 1):
@@ -183,6 +212,9 @@ def prepare(src: Sources, cfg: Config, out_dir: Path, workers: int = 4, limit: i
     manifest.to_csv(out_dir / "manifest.csv", index=False)
     counts = manifest.status.fillna("not attempted").str.split(":").str[0].value_counts()
     log("Prepared: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
+    if "scans" in manifest:
+        have = manifest.scans.dropna().value_counts()
+        log("Scans per knee: " + ", ".join(f"{k} {v}" for k, v in have.items()))
     errs = manifest[manifest.status.fillna("").str.startswith("error")]
     if len(errs):
         log("First errors:")

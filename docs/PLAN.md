@@ -43,17 +43,17 @@ Ablations, each a one-line config change or a small code change:
 - **Pooling:** global pooling instead of region-restricted attention. This tests whether localization matters.
 - **Segmentation head:** removed (no mask supervision).
 - **Backbone:** ResNet-18, ResNet-34 and ConvNeXt-T.
-- **Second sequence:** add sagittal IW-TSE fat-sat, registered to DESS by DICOM geometry. Expected to help BMLs and effusion; Knee3DVLM found that fusing two sequences beat either alone.
+- **Scans read:** fat-suppressed sagittal + coronal + DESS (default) against DESS alone, and against the two TSE scans alone (the clinical case). The fat-suppressed scan is expected to help BMLs and effusion; Knee3DVLM found that fusing two sequences beat either alone.
 
 Secondary (reader study, small):
-- **Design:** about 50 test knees, read in Weasis with the Knee MOAKS plugin, with and without the AI's suggested grades.
+- **Design:** about 50 test knees, read with and without the AI's suggested grades (in Weasis with the Knee MOAKS plugin, or any viewer that reads `moaks.json`).
 - **Outcomes:** reading time, and agreement with the OAI reference.
 
 ## Steps and rough timing
 
 | Step | Work | Time |
 |---|---|---|
-| 1 | Download 3DReasonKnee, and the OAI DESS image packages (baseline `0.C.2` first) | days (download) |
+| 1 | Download 3DReasonKnee, and the three OAI series per knee (`kneemoaks-ai oai-list`; one archive per series) | days (download) |
 | 2 | `kneemoaks-ai inspect`, then `prepare --limit 50` to check, then the full `prepare` | 1 day |
 | 3 | Baseline training with `configs/default.yaml` | about 1 day on one A100 or similar |
 | 4 | Evaluation, ablations, error review in the HTML reports | 1–2 weeks |
@@ -70,5 +70,6 @@ The `small_gpu.yaml` settings fit 12–16 GB. Prediction alone runs on a Mac (MP
 
 * **Mask quality.** 3DReasonKnee's boxes match expert segmentation with a mean Dice of 0.72, which is enough for pooling regions. The model's own segmentation is supervised by these masks and will inherit their errors.
 * **Rare items.** Items with fewer than 10 abnormal training labels are reported but not modeled.
-* **Generalization.** The model sees only OAI DESS at 3T. Clinical PD/T2 fat-sat protocols need fine-tuning on locally scored knees, which the Weasis plugin can produce.
+* **Generalization.** OAI's TSE scans resemble clinical PD/T2 fat-sat protocols, but OAI is one scanner model at 3T. Accuracy on clinical scans must be measured against local readers, and fine-tuning on locally scored knees may be needed.
+* **Registration.** The masks reach the fat-suppressed scan through a rigid DESS registration; a failed registration (more than 15 mm or 12°) falls back to scanner coordinates and is logged per knee.
 * **Sharing.** Weights trained on OAI fall under its data use agreement: check before releasing them.

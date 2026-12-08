@@ -65,8 +65,9 @@ def predict_loader(model, loader, device, amp: bool):
     probs, ys, idxs = [], [], []
     for batch in loader:
         x = batch["image"].to(device, non_blocking=True)
+        pres = batch["present"].to(device)
         with torch.autocast(device.type, enabled=amp and device.type == "cuda", dtype=torch.bfloat16):
-            out = model(x)
+            out = model(x, pres)
         probs.append(out["logits"].float().softmax(-1).cpu().numpy())
         ys.append(batch["y"].numpy())
         idxs.append(batch["idx"].numpy())
@@ -84,8 +85,7 @@ def train(work: Path, cfg: Config, out: Path, device: str | None = None, log=pri
 
     manifest, targets, y = load_prepared(work)
     modeled = [t for t in targets if t.modeled]
-    tr = manifest[manifest.split == "train"]
-    va = manifest[manifest.split == "val"]
+    tr, va, _ = split_by_participant(manifest, log)
     if len(tr) == 0 or len(va) == 0:
         raise RuntimeError(f"need train and val scans; have {len(tr)} train, {len(va)} val")
     log(f"Training on {len(tr)} scans, validating on {len(va)}; {len(modeled)} targets; device {dev}")
@@ -131,12 +131,13 @@ def train(work: Path, cfg: Config, out: Path, device: str | None = None, log=pri
             set_lr(step)
             step += 1
             x = batch["image"].to(dev, non_blocking=True)
+            pres = batch["present"].to(dev)
             seg = batch["seg"].to(dev)
             yb = batch["y"].to(dev)
             use_teacher = batch["has_seg"].all().item() and random.random() < teacher_p
             reg = onehot_regions(seg, n_seg) if use_teacher else None
             with torch.autocast(dev.type, enabled=amp, dtype=torch.bfloat16):
-                o = model(x, regions_onehot=reg)
+                o = model(x, pres, regions_onehot=reg)
             lg = grading_loss(o["logits"], yb, cw, cfg.label_smoothing)
             if (seg != regions.IGNORE).any():
                 ls = F.cross_entropy(o["seg_logits"].float(), seg, ignore_index=regions.IGNORE)
@@ -181,6 +182,22 @@ def train(work: Path, cfg: Config, out: Path, device: str | None = None, log=pri
     (out / "history.json").write_text(json.dumps(history, indent=1))
     log(f"Best validation score {best:.3f} at epoch {best_epoch}; saved {ckpt}")
     return ckpt
+
+
+def split_by_participant(manifest, log=print):
+    """train, val and test rows, with no participant in more than one of them.
+
+    The test split is kept as published (so results compare with other work on it); a participant's
+    knees and visits are removed from training and validation if any of them is in test, and from
+    training if any is in validation.
+    """
+    te = manifest[manifest.split == "test"]
+    va = manifest[(manifest.split == "val") & ~manifest.participant.isin(set(te.participant))]
+    tr = manifest[(manifest.split == "train") & ~manifest.participant.isin(set(te.participant) | set(va.participant))]
+    dropped = (manifest.split == "train").sum() - len(tr) + (manifest.split == "val").sum() - len(va)
+    if dropped:
+        log(f"Removed {dropped} training/validation scans whose participant also has scans in a later split")
+    return tr, va, te
 
 
 def _f(v) -> str:
