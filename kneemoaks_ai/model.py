@@ -15,8 +15,11 @@ Architecture
   3DReasonKnee's masks; at prediction it tells each MOAKS item where to look.
 * Region-restricted attention pooling: every MOAKS target has a learned query; it attends over
   the cells of its region (dilated by two cells in-plane) and the attended embedding is
-  classified into the target's grades. The attention map is the heat map shown in the report: it is exactly the
-  weighting the prediction was computed from.
+  classified into the target's grades, together with the strongest response in the region (so a small lesion
+  counts before attention has learned to find it) and a whole-knee term.
+* Heat map: for each finding, how much each location added to the predicted abnormal grade over normal. It
+  is an exact split of the two location-dependent terms of the grade's score (attention-pooled and
+  region maximum), not a saliency map computed afterwards.
 """
 
 from __future__ import annotations
@@ -217,7 +220,31 @@ class KneeMoaksNet(nn.Module):
             out["attention"] = att.view(B, -1, Dp, h, w)
             out["seg_probs"] = probs
             out["series_weights"] = series_w.float()
+            out["evidence"] = self._evidence(logits, att, E, gm).view(B, -1, Dp, h, w)
         return out
+
+    def _evidence(self, logits, att, E, gm) -> torch.Tensor:
+        """Per target and location, how much that location added to the likeliest abnormal grade's logit over
+        the normal grade's (B, T, N). An exact split of the two location-dependent terms of the logit: the
+        attention-pooled term (each cell's weight times its score) and the region-maximum term (each channel's
+        score goes to the cell that held the maximum)."""
+        B, T, K = logits.shape
+        k = 1 + logits[..., 1:].float().masked_fill(~self.valid[:, 1:], -1e9).argmax(-1)  # B, T
+        dW = self.W[torch.arange(T)[None], k] - self.W[:, 0][None]  # B, T, Emb
+        dM = self.M[torch.arange(T)[None], k] - self.M[:, 0][None]
+        pooled = att * torch.einsum("bte,ben->btn", dW, E)
+        ev = pooled.clone()
+        for g in range(gm.shape[1]):
+            ts = torch.nonzero(self.target_group == g).flatten()
+            if len(ts) == 0:
+                continue
+            pen = E + torch.log(gm[:, g : g + 1].clamp_min(1e-4)) * 10.0  # exactly what _region_max takes the max of
+            vals, idx = pen.max(-1)  # B, Emb: each channel's maximum and the cell that holds it
+            contrib = dM[:, ts] * vals.unsqueeze(1)  # B, t, Emb
+            part = ev[:, ts]  # advanced indexing copies: add into the copy, then write it back
+            part.scatter_add_(2, idx.unsqueeze(1).expand(-1, len(ts), -1), contrib)
+            ev[:, ts] = part
+        return ev
 
 
 # ---------------------------------------------------------------- checkpoints

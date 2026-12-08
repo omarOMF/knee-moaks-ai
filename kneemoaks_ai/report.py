@@ -37,8 +37,8 @@ def _kind(t) -> str:
 
 def payload(pred, eval_summary: dict | None = None, note: str = "") -> dict:
     D, H, W = pred.volume.shape
-    T, Dp, h, w = pred.attention.shape
-    att = np.clip(pred.attention.astype(np.float32) * 255.0, 0, 255).astype(np.uint8)
+    T, Dp, h, w = pred.heat.shape
+    att = np.clip(pred.heat.astype(np.float32) * 255.0, 0, 255).astype(np.uint8)
     seg_classes = []
     for name in regions.SEG_CLASSES:
         label, color = regions.SEG_DISPLAY.get(name, ("Background", "#000000"))
@@ -180,6 +180,7 @@ TEMPLATE = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Knee MOAKS AI report</title>
+<meta name="claude:search" content="An interactive knee MRI report: a three-plane viewer of the knee's scans with MOAKS subregions and heat maps, and every MOAKS item with its suggested grade and probability. Pick a finding to see where the model looked and which scan it read it from. A radiology structured report or knee osteoarthritis scoring sheet.">
 <style>
 :root{--bg:#1C1C1E;--card:#2C2C2E;--line:#3A3A3C;--text:#F2F2F7;--muted:#8E8E93;--accent:#0A84FF;
 --g0:#30D158;--g1:#FFD60A;--g2:#FF9F0A;--g3:#FF453A}
@@ -305,7 +306,7 @@ color:var(--text);font:inherit;font-size:12px;cursor:pointer}
         <span class="chip" id="slicechip"></span>
       </div>
       <div class="legend" id="legend"></div>
-      <div class="selected" id="selected"><span class="sub">Pick a finding to see where the model looked.</span></div>
+      <div class="selected" id="selected"><span class="sub">Pick a finding to see the evidence the model found for it.</span></div>
     </div>
     <div class="card" style="margin-top:20px" id="keyscard">
       <h2 id="keyshead">Most likely findings</h2>
@@ -388,7 +389,7 @@ function setup(){
   }
   if (DATA.mode==="regions") $("#foot").innerHTML = "MOAKS subregions drawn on this scan. Pick a region to highlight it and see what MOAKS scores there. Left knees are shown mirrored so medial is always on the same side.";
   else $("#foot").innerHTML = REF ? "OAI MOAKS reference grades with 3DReasonKnee's region masks (nnU-Net, CC BY 4.0). Picking a finding shows the region it is read in. Left knees are shown mirrored so medial is always on the same side." : "Research prototype. Grades are suggestions from a model trained on OAI MOAKS reads, for a trained reader to confirm. Not for clinical use. "+
-    "Heat maps show where in each region the model's attention was concentrated. Slice spacing "+DATA.spacing+" mm; left knees are shown mirrored so medial is always on the same side.";
+    "Heat maps show, for each finding, how much each location added to the predicted grade over normal. Slice spacing "+DATA.spacing+" mm; left knees are shown mirrored so medial is always on the same side.";
   const sl = $("#slice"); sl.max = D-1; sl.value = st.d; sl.oninput = () => { st.d = +sl.value; draw(); };
   document.querySelectorAll("#layers button").forEach(b => b.onclick = () => {
     const k=b.dataset.k;
@@ -407,12 +408,15 @@ function setup(){
       st.scan=k; V=sc.arr; sb.querySelectorAll("button").forEach((x,j)=>x.classList.toggle("on", j===k)); draw(); }}); sb.appendChild(b); });
   }
   if (DATA.moaks){
-    const save=(name,type,text)=>{ const a=el("a",{href:URL.createObjectURL(new Blob([text],{type})),download:name}); document.body.appendChild(a); a.click(); a.remove(); };
+    const save=(name,type,text,btn)=>{
+      const a=el("a",{href:URL.createObjectURL(new Blob([text],{type})),download:name}); document.body.appendChild(a); a.click(); a.remove();
+      // inside a host page that blocks downloads, copy instead
+      if (window.self!==window.top && navigator.clipboard){ navigator.clipboard.writeText(text).then(()=>{ const t=btn.textContent; btn.textContent="Copied "+name; setTimeout(()=>btn.textContent=t,1800); }).catch(()=>{}); } };
     $("#dljson").hidden=false; $("#dlcsv").hidden=false;
-    $("#dljson").onclick=()=>save("moaks.json","application/json",JSON.stringify(DATA.moaks,null,1));
-    $("#dlcsv").onclick=()=>{ const it=DATA.moaks.items; const cols=["target","label","category","structure","subregion","grade","p_abnormal","flagged"];
+    $("#dljson").onclick=e=>save("moaks.json","application/json",JSON.stringify(DATA.moaks,null,1),e.currentTarget);
+    $("#dlcsv").onclick=e=>{ const btn=e.currentTarget; const it=DATA.moaks.items; const cols=["target","label","category","structure","subregion","grade","p_abnormal","flagged"];
       const q=v=>{ v=String(v); return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v; };
-      save("moaks.csv","text/csv",[cols.join(",")].concat(it.map(r=>cols.map(c=>q(r[c])).join(","))).join("\n")); };
+      save("moaks.csv","text/csv",[cols.join(",")].concat(it.map(r=>cols.map(c=>q(r[c])).join(","))).join("\n"),btn); };
   }
   views.forEach(v => bindView(v));
   document.addEventListener("keydown", e => {
@@ -508,7 +512,7 @@ function select(i, jump=true){
 function reliedHTML(t){
   const r=t.relied||{}; const ks=Object.keys(r); if (ks.length<2) return "";
   const nm=k=>(DATA.roleNames&&DATA.roleNames[k])||k;
-  return `<div class="relied">Where the model looked, it read mostly from
+  return `<div class="relied">At the strongest evidence, how much each scan counted
     <div class="bar">${ks.map(k=>`<i style="width:${(r[k]*100).toFixed(1)}%;background:${SCANCOL[k]||'#8E8E93'}"></i>`).join("")}</div>
     <div class="lab">${ks.map(k=>`<span><i class="pip" style="background:${SCANCOL[k]||'#8E8E93'};width:8px;height:8px"></i>${nm(k)} <b>${(r[k]*100).toFixed(0)}%</b></span>`).join("")}</div></div>`;
 }

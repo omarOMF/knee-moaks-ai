@@ -34,7 +34,7 @@ sagittal DESS (optional) ┘   (registered to the                               
 * **Uses 3DReasonKnee's outlines without redrawing them.** They were drawn on DESS. Every scan of a session is put on the fat-suppressed scan's grid and registered to it rigidly (the knee moves a little between sequences), and the outlines follow the DESS transform.
 
 * **Grades each item in its own region.** The network first finds the MOAKS regions: 15 bone subregions, both menisci, the cruciates, the patellar tendon, Hoffa's fat pad and the effusion recess. Then it grades each item only from voxels inside that item's region. For example, the BML in the medial femur central subregion is graded from that subregion alone.
-* **Explainable by construction.** The heat map in the report is the attention weighting the grade is pooled with, not a separate saliency map added afterwards, and the report shows how much each scan counted where the model looked.
+* **Explainable by construction.** The heat map shows, for each finding, how much each location added to the predicted grade over normal. It is an exact split of the location-dependent part of the grade's score, not a saliency map added afterwards. The report also shows how much each scan counted at the strongest evidence.
 * **Same split as the published benchmarks.** It uses 3DReasonKnee's subject-disjoint train/val/test split, so test results can be compared with:
   - 3DReasonKnee (2025): exact-grade accuracy 0.61;
   - Knee3DVLM (2026): macro AUC 0.79 over 57 normal/abnormal targets.

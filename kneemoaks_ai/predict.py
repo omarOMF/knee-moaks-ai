@@ -31,7 +31,7 @@ class Prediction:
     regions: np.ndarray  # (D, H, W) uint8 seg class per voxel
     targets: list[Target]
     probs: np.ndarray  # (T, K)
-    attention: np.ndarray  # (T, D', h, w) float16, each target's map scaled to max 1
+    heat: np.ndarray  # (T, D', h, w) float16: per target, the evidence map (what each location added to the grade), max 1
     stride: int
     thresholds: dict[str, float] = field(default_factory=dict)
     model_info: dict = field(default_factory=dict)
@@ -59,10 +59,10 @@ class Prediction:
         return bool(self.p_abnormal[i] >= self.thresholds.get(t.name, 0.5))
 
     def relied_on(self, i: int) -> dict[str, float]:
-        """How much each scan counted where target i's attention peaked (shares summing to 1)."""
+        """How much each scan counted where target i's heat map peaks (shares summing to 1)."""
         if self.series_weights is None or not self.roles:
             return {}
-        a = self.attention[i].astype(np.float32)
+        a = self.heat[i].astype(np.float32)
         dp, hc, wc = np.unravel_index(int(np.argmax(a)), a.shape)
         sw = self.series_weights
         h8 = min(sw.shape[2] - 1, hc * sw.shape[2] // a.shape[1])
@@ -72,14 +72,14 @@ class Prediction:
         return {r: round(float(x), 3) for r, x in zip(self.roles, v) if x > 0}
 
     def peak_mm(self, i: int) -> dict:
-        """Target i's attention peak in scanner coordinates (RAS and DICOM's LPS, millimetres)."""
+        """Target i's heat-map peak in scanner coordinates (RAS and DICOM's LPS, millimetres)."""
         d, h, w = self.peak(i)
         ras = self.geometry.affine @ np.array([d, h, w, 1.0])
         return {"ras": [round(float(v), 1) for v in ras[:3]], "lps": [round(float(-ras[0]), 1), round(float(-ras[1]), 1), round(float(ras[2]), 1)]}
 
     def peak(self, i: int) -> tuple[int, int, int]:
-        """Voxel (d, h, w) where target i's attention is highest."""
-        a = self.attention[i]
+        """Voxel (d, h, w) where target i's heat map is highest."""
+        a = self.heat[i]
         dp, hc, wc = np.unravel_index(int(np.argmax(a.astype(np.float32))), a.shape)
         D, H, W = self.volume.shape
         cell = H // a.shape[1]
@@ -159,8 +159,8 @@ def predict(checkpoint: Path, input_path: Path, side: str | None = None, device:
     pres = torch.from_numpy(present).unsqueeze(0).to(dev)
     out = model(x, pres, return_maps=True)
     probs = out["logits"].float().softmax(-1)[0].cpu().numpy()
-    att = out["attention"][0].float()
-    att = att / att.flatten(1).amax(1).clamp_min(1e-12).view(-1, 1, 1, 1)
+    ev = out["evidence"][0].float().clamp_min(0)
+    heat = ev / ev.flatten(1).amax(1).clamp_min(1e-12).view(-1, 1, 1, 1)
     sp = out["seg_probs"].float()
     D, H, W = images.shape[1:]
     full = F.interpolate(sp, size=(D, H, W), mode="trilinear", align_corners=False)
@@ -174,7 +174,7 @@ def predict(checkpoint: Path, input_path: Path, side: str | None = None, device:
         regions=seg,
         targets=model.targets,
         probs=probs,
-        attention=att.cpu().numpy().astype(np.float16),
+        heat=heat.cpu().numpy().astype(np.float16),
         stride=cfg.slice_stride,
         thresholds=extra.get("thresholds", {}),
         model_info={"backbone": cfg.backbone, "epoch": extra.get("epoch"), "val": extra.get("val"),
@@ -228,7 +228,7 @@ def reference_read(work: Path, study: str) -> Prediction:
     return Prediction(
         study={"patient_id": str(row["patient_id"]), "study_date": str(row.get("study_folder", "")),
                "series_description": f"OAI {row.get('time', '')} · reference read", "knee_side": side},
-        geometry=geo, volume=vol, regions=seg_show, targets=keep, probs=probs, attention=att, stride=stride,
+        geometry=geo, volume=vol, regions=seg_show, targets=keep, probs=probs, heat=att, stride=stride,
         thresholds={}, model_info={"backbone": "OAI readers", "epoch": None}, volumes=volumes, roles=roles,
     )
 
@@ -327,7 +327,7 @@ def write_outputs(pred: Prediction, out_dir: Path, eval_summary: dict | None = N
         "study": pred.study,
         "model": {k: v for k, v in pred.model_info.items() if k != "val"},
         "scans": pred.scans,
-        "coordinates": "peak_mm.lps is DICOM patient coordinates (mm); peak_voxel is (sagittal slice, row, column) "
+        "coordinates": "peak_* is where the heat map (evidence for the grade) is highest; peak_mm.lps is DICOM patient coordinates (mm); peak_voxel is (sagittal slice, row, column) "
                        "of the standardized grid, left knees mirrored",
         "items": items,
     }

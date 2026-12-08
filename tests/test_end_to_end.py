@@ -85,7 +85,7 @@ def test_predict_from_dicom_writes_viewer_independent_outputs(run):
     pred = predict(ckpt, study / "00mDESS" / "0.C.2" / row.patient_id, device="cpu")
     assert pred.study["knee_side"] == ("Right" if row.knee_side == "1" else "Left")
     assert set(pred.volumes) == {"sag_fs", "cor", "sag_3d"}
-    assert pred.attention.shape[0] == len(pred.targets)
+    assert pred.heat.shape[0] == len(pred.targets) and float(pred.heat.max()) <= 1.0
     files = write_outputs(pred, out / "report")
     doc = json.loads(files["json"].read_text())
     assert doc["format"] == "kneemoaks-ai/moaks-v1" and len(doc["items"]) == len(pred.targets)
