@@ -21,7 +21,7 @@ import re
 from pathlib import Path
 
 ROLES = {
-    "sag_fs": "Sagittal fat-suppressed",
+    "sag_fs": "Sagittal fat-sat",
     "cor": "Coronal",
     "sag_3d": "Sagittal 3D (DESS)",
 }
