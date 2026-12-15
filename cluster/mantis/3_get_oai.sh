@@ -10,6 +10,8 @@
 #   srun --qos=general --cpus-per-task=4 --mem=8gb --time=3-00:00:00 --pty bash
 #   bash cluster/mantis/3_get_oai.sh <package-id> <nda-username>
 # Detach with Ctrl-b d; reattach later with `tmux attach -t oai`.
+# To start with one visit only (e.g. baseline), put VISITS=00M in front of the command. Running it
+# again later without VISITS downloads the rest, and what is already there is skipped.
 set -eo pipefail
 PKG=${1:?give the NDA package ID}
 USER_NDA=${2:?give your NDA username}
@@ -22,7 +24,7 @@ IMAGE03=$(find "$KM_ROOT/nda_package" -name 'image03*.txt' | head -1)
 echo "image03: $IMAGE03"
 
 # 2. which archives to fetch: fat-sat sagittal, coronal and DESS of each knee in 3DReasonKnee
-kneemoaks-ai oai-list --image03 "$IMAGE03" --reasonknee "$KM_RK" --out "$KM_ROOT/oai_series"
+kneemoaks-ai oai-list --image03 "$IMAGE03" --reasonknee "$KM_RK" --out "$KM_ROOT/oai_series" ${VISITS:+--visits $VISITS}
 N=$(grep -c '^s3://' "$KM_ROOT/oai_series.txt" || true)
 if [ "$N" -eq 0 ]; then
   echo "No series were selected. Send me the first three lines of $IMAGE03 so the list can be fixed."
