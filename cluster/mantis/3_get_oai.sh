@@ -23,6 +23,12 @@ echo "image03: $IMAGE03"
 
 # 2. which archives to fetch: fat-sat sagittal, coronal and DESS of each knee in 3DReasonKnee
 kneemoaks-ai oai-list --image03 "$IMAGE03" --reasonknee "$KM_RK" --out "$KM_ROOT/oai_series"
+N=$(grep -c '^s3://' "$KM_ROOT/oai_series.txt" || true)
+if [ "$N" -eq 0 ]; then
+  echo "No series were selected. Send me the first three lines of $IMAGE03 so the list can be fixed."
+  exit 1
+fi
+echo "$N archives to download (we expect about three per knee in 3DReasonKnee)"
 
 # 3. fetch them (if this stops, run the script again: files already downloaded are skipped), then unpack
 downloadcmd -dp "$PKG" -u "$USER_NDA" -t "$KM_ROOT/oai_series.txt" -d "$KM_ROOT/oai_downloads" -wt 8

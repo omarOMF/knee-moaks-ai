@@ -183,15 +183,18 @@ def prepare(src: Sources, cfg: Config, out_dir: Path, workers: int = 4, limit: i
     if masks_dir is not None:
         log(f"  {len(masks)} mask files")
     role_index = None
-    if src.oai_images and any(r != "sag_3d" for r in cfg.series):
-        log(f"Finding the other scans ({', '.join(r for r in cfg.series if r != 'sag_3d')}) by series description…")
+    if src.oai_images:
+        # also finds the DESS when the unpacked folders don't follow OAI's <patient>/<date>/<series> layout
+        log("Reading one DICOM header per series to find each knee's scans by series description…")
         role_index = series.index_oai_headers(Path(src.oai_images), log=log)
     jobs = []
     for r in studies.to_dict("records"):
         key = (str(r["patient_id"]), str(r["study_folder"]), str(r["series_folder"]))
         dess = series_index.get(key) if series_index else None
-        others = (series.oai_roles_for(role_index, r["patient_id"], r["study_folder"], imaging.side_code(r["knee_side"]))
-                  if role_index else {})
+        found = (series.oai_roles_for(role_index, r["patient_id"], r["study_folder"], imaging.side_code(r["knee_side"]))
+                 if role_index else {})
+        dess = dess or found.get("sag_3d")
+        others = {k: v for k, v in found.items() if k in cfg.series}
         jobs.append((r, _nifti_path(r, src), dess, others, _mask_path(r, masks), cfg, out_dir))
     results = []
     if workers <= 1:

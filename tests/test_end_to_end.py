@@ -128,3 +128,15 @@ def test_prepare_limit_keeps_split(run):
     m = prepare(Sources(data, out / "syn" / "OAI", None, None), cfg, out / "work_limit", workers=1, limit=1,
                 log=lambda *_: None)
     assert m.groupby("split").size().max() == 1 and set(m.split) == {"train", "val", "test"}
+
+
+def test_prepare_finds_scans_in_any_folder_layout(run):
+    # NDA's per-series archives may unpack without OAI's <patient>/<date>/<series> folders
+    import shutil
+
+    out, data, cfg, _, _ = run
+    flat = out / "flat_oai"
+    for i, d in enumerate(sorted(p for p in (out / "syn" / "OAI").rglob("*") if p.is_dir() and any(f.is_file() for f in p.iterdir()))):
+        shutil.copytree(d, flat / f"archive_{i:04d}" / "DICOM")
+    m = prepare(Sources(data, flat, None, None), cfg, out / "work_flat", workers=1, limit=1, log=lambda *_: None)
+    assert (m.status == "ok").all() and (m.scans == "sag_fs,cor,sag_3d").all()
