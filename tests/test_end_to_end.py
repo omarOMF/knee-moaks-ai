@@ -120,3 +120,11 @@ def test_predict_without_dess(run, tmp_path):
     pred = predict(ckpt, tmp_path, device="cpu")
     assert set(pred.volumes) == {"sag_fs", "cor"}
     assert np.isfinite(pred.probs).all()
+
+
+def test_prepare_limit_keeps_split(run):
+    # the cluster trial runs prepare with a limit, then train, which needs the split column
+    out, data, cfg, _, _ = run
+    m = prepare(Sources(data, out / "syn" / "OAI", None, None), cfg, out / "work_limit", workers=1, limit=1,
+                log=lambda *_: None)
+    assert m.groupby("split").size().max() == 1 and set(m.split) == {"train", "val", "test"}

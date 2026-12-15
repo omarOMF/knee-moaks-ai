@@ -53,6 +53,14 @@ def test_download_list(tmp_path):
     assert (tmp_path / "get.txt").read_text().split() == ["s3://nda/1/00m/a.tar.gz", "s3://nda/1/00m/b.tar.gz",
                                                           "s3://nda/1/00m/e.tar.gz"]
     assert series.download_list(f, tmp_path / "one", ["sag_fs"], ["00M"], participants={"9000002"}) == 0
+    # only the knees 3DReasonKnee grades: right knee of 9000001 at baseline and 12 months
+    split = tmp_path / "train_split.csv"
+    split.write_text("patient_id,time,knee_side\n9000001,00M,1\n9000001,12M,1\n")
+    knees = series.reasonknee_knees([split])
+    assert knees == {("9000001", "V00", "R"), ("9000001", "V01", "R")}
+    assert series.download_list(f, tmp_path / "rk", ["sag_fs", "cor", "sag_3d"], knees=knees) == 3
+    assert (tmp_path / "rk.txt").read_text().split() == ["s3://nda/1/00m/a.tar.gz", "s3://nda/1/00m/b.tar.gz",
+                                                         "s3://nda/1/12m/d.tar.gz"]
 
 
 def test_rigid_registration_recovers_a_shift_across_contrasts():

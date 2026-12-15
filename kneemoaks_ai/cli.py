@@ -232,20 +232,19 @@ def cmd_demo(a):
 
 
 def cmd_oai_list(a):
-    from .series import download_list
+    from .series import download_list, reasonknee_knees
 
     roles = [r.strip() for r in a.series.split(",")]
     visits = [v.strip() for v in a.visits.split(",")] if a.visits else None
-    pids = None
+    knees = None
     if a.reasonknee:
-        import pandas as pd
-
         from .prepare import split_files
 
-        pids = set()
-        for f in split_files(Path(a.reasonknee)).values():
-            pids |= set(pd.read_csv(f, dtype=str).patient_id)
-    n = download_list(Path(a.image03), Path(a.out), roles, visits, pids)
+        knees = reasonknee_knees(list(split_files(Path(a.reasonknee)).values()))
+        _log(f"3DReasonKnee has {len(knees)} knees (participant, visit, side) with MOAKS grades")
+    elif visits is None:
+        visits = ["00M"]
+    n = download_list(Path(a.image03), Path(a.out), roles, visits, knees=knees)
     _log(f"{n} series selected: {Path(a.out).with_suffix('.txt')} (addresses for NDA's download tool) "
          f"and {Path(a.out).with_suffix('.csv')}")
 
@@ -330,8 +329,8 @@ def main(argv=None):
     s.add_argument("--image03", required=True, help="image03.txt from the NDA package of the OAI collection")
     s.add_argument("--out", required=True, help="output name; writes NAME.txt and NAME.csv")
     s.add_argument("--series", default="sag_fs,cor,sag_3d")
-    s.add_argument("--visits", default="00M", help="comma-separated, e.g. 00M,12M,24M")
-    s.add_argument("--reasonknee", help="only the participants in 3DReasonKnee's split files")
+    s.add_argument("--visits", help="comma-separated, e.g. 00M,12M (default: every visit 3DReasonKnee has, else 00M)")
+    s.add_argument("--reasonknee", help="only the knees in 3DReasonKnee's split files (participant, visit, side)")
     s.set_defaults(fn=cmd_oai_list)
 
     s = sub.add_parser("oai-unpack", help="unpack the downloaded OAI archives")

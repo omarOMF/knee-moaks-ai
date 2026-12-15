@@ -132,12 +132,13 @@ def oai_roles_for(index: dict, patient: str, date: str, side: str) -> dict[str, 
 
 
 def download_list(image03: Path, out: Path, roles: list[str], visits: list[str] | None = None,
-                  participants: set[str] | None = None) -> int:
+                  participants: set[str] | None = None, knees: set[tuple[str, str, str]] | None = None) -> int:
     """From NDA's image03 manifest of the OAI collection, the archives of the wanted series only.
 
     NDA stores OAI images as one archive per series, so there is no need to download whole visits. Writes
     ``<out>.txt`` (one s3 address per line, for NDA's download tool) and ``<out>.csv`` (what each one is).
-    Returns the number of series selected.
+    ``knees``, if given, keeps only these (participant, image03 visit such as V00, side R/L), e.g. the knees
+    3DReasonKnee has grades for (see :func:`reasonknee_knees`). Returns the number of series selected.
     """
     want_family = {f for f, r in OAI_FAMILY.items() if r in roles}
     want_visit = {OAI_VISITS.get(v.upper(), v.upper()) for v in visits} if visits else None
@@ -163,6 +164,8 @@ def download_list(image03: Path, out: Path, roles: list[str], visits: list[str] 
             pid = line[col["src_subject_id"]].strip()
             if participants and pid not in participants:
                 continue
+            if knees is not None and (pid, visit, side[0]) not in knees:
+                continue
             rows.append({"participant": pid, "visit": visit, "description": desc, "role": OAI_FAMILY[family],
                          "side": side[0], "s3": line[col["image_file"]].strip()})
     seen, uniq = set(), []
@@ -178,6 +181,20 @@ def download_list(image03: Path, out: Path, roles: list[str], visits: list[str] 
         w.writeheader()
         w.writerows(uniq)
     return len(uniq)
+
+
+def reasonknee_knees(split_files: list[Path]) -> set[tuple[str, str, str]]:
+    """(participant, image03 visit, side) of every knee in 3DReasonKnee's split files."""
+    import pandas as pd
+
+    out = set()
+    for f in split_files:
+        df = pd.read_csv(f, dtype=str)
+        for pid, time, ks in zip(df.patient_id, df.time, df.knee_side):
+            visit = OAI_VISITS.get(str(time).strip().upper(), str(time).strip().upper())
+            side = "R" if str(ks).strip() in ("1", "R", "RIGHT") else "L"
+            out.add((str(pid).strip(), visit, side))
+    return out
 
 
 def unpack_archives(archives: Path, out: Path, log=None) -> int:

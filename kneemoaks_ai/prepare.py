@@ -168,7 +168,7 @@ def prepare(src: Sources, cfg: Config, out_dir: Path, workers: int = 4, limit: i
     studies = studies[studies.split.isin(splits)]
     studies = studies[studies.study_id.isin(set(df_targets.study_id))]
     if limit:
-        studies = studies.groupby("split", group_keys=False).apply(lambda g: g.head(limit))
+        studies = studies.groupby("split").head(limit)  # keeps every column, including split
     log(f"  {len(studies)} scans to prepare")
 
     series_index = None
