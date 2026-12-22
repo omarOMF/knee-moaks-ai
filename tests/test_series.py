@@ -74,3 +74,16 @@ def test_rigid_registration_recovers_a_shift_across_contrasts():
     back = register.apply(t, moved, 1.0)
     inner = (slice(5, -5),) * 3
     assert np.abs(back - vol)[inner].mean() < 0.5 * np.abs(moved - vol)[inner].mean()
+
+
+def test_download_list_looks_up_addresses_of_relative_paths(tmp_path):
+    # the OAI's image03 gives paths inside the package; NDA's tool only takes s3 addresses
+    man = tmp_path / "image03.txt"
+    man.write_text('"src_subject_id"\t"visit"\t"image_description"\t"image_file"\n'
+                   '"9008884"\t"V06"\t"SAG_3D_DESS_RIGHT"\t"image03/48m/6.C.1/9008884/20090213/12744509.tar.gz"\n')
+    files = tmp_path / "package_file_metadata_1.txt"
+    files.write_text("PACKAGE_FILE_ID,DOWNLOAD_ALIAS,FILE_SIZE,NDA_S3_URL\n"
+                     "1,image03/48m/6.C.1/9008884/20090213/12744503.tar.gz,5,s3://b/x/9008884/20090213/12744503.tar.gz\n"
+                     "2,image03/48m/6.C.1/9008884/20090213/12744509.tar.gz,5,s3://b/x/9008884/20090213/12744509.tar.gz\n")
+    assert series.download_list(man, tmp_path / "o", ["sag_3d"], package_files=files) == 1
+    assert (tmp_path / "o.txt").read_text() == "s3://b/x/9008884/20090213/12744509.tar.gz\n"

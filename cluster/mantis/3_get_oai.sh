@@ -21,15 +21,23 @@ source "$(dirname "$0")/env.sh"
 conda activate "$KM_ENV"
 
 # 1. only the image03 table from the package (one row per OAI series, with its archive address)
-downloadcmd -dp "$PKG" -u "$USER_NDA" --file-regex '.*image03\.txt$' -d "$KM_ROOT/nda_package"
-IMAGE03=$(find "$KM_ROOT/nda_package" -name 'image03*.txt' | head -1)
+FILES=$HOME/NDA/nda-tools/downloadcmd/packages/$PKG/package_file_metadata_$PKG.txt   # the tool's list of the package's files
+IMAGE03=$(find "$KM_ROOT/nda_package" -name 'image03*.txt' 2>/dev/null | head -1)
+if [ -z "$IMAGE03" ] || [ ! -f "$FILES" ]; then
+  downloadcmd -dp "$PKG" -u "$USER_NDA" --file-regex '.*image03\.txt$' -d "$KM_ROOT/nda_package"
+  IMAGE03=$(find "$KM_ROOT/nda_package" -name 'image03*.txt' | head -1)
+fi
 echo "image03: $IMAGE03"
+[ -f "$FILES" ] || FILES=$(find "$HOME/NDA" -name "package_file_metadata_$PKG.txt" | head -1)
+echo "package file list: $FILES"
 
 # 2. which archives to fetch: fat-sat sagittal, coronal and DESS of each knee in 3DReasonKnee
-kneemoaks-ai oai-list --image03 "$IMAGE03" --reasonknee "$KM_RK" --out "$KM_ROOT/oai_series" ${VISITS:+--visits $VISITS} ${SUBSET:+--subset $SUBSET}
+kneemoaks-ai oai-list --image03 "$IMAGE03" --reasonknee "$KM_RK" --out "$KM_ROOT/oai_series" --package-files "$FILES" ${VISITS:+--visits $VISITS} ${SUBSET:+--subset $SUBSET}
 N=$(grep -c '^s3://' "$KM_ROOT/oai_series.txt" || true)
 if [ "$N" -eq 0 ]; then
-  echo "No series were selected. Send me the first three lines of $IMAGE03 so the list can be fixed."
+  echo "No addresses were found. Send me what these two commands print:"
+  echo "  head -3 $KM_ROOT/oai_series.csv"
+  echo "  head -3 $FILES"
   exit 1
 fi
 echo "$N archives to download (about three per knee)"

@@ -134,7 +134,7 @@ def oai_roles_for(index: dict, patient: str, date: str, side: str) -> dict[str, 
 
 def download_list(image03: Path, out: Path, roles: list[str], visits: list[str] | None = None,
                   participants: set[str] | None = None, knees: set[tuple[str, str, str]] | None = None,
-                  subset: dict[str, tuple[set, int]] | None = None) -> int:
+                  subset: dict[str, tuple[set, int]] | None = None, package_files: Path | None = None) -> int:
     """From NDA's image03 manifest of the OAI collection, the archives of the wanted series only.
 
     NDA stores OAI images as one archive per series, so there is no need to download whole visits. Writes
@@ -142,7 +142,9 @@ def download_list(image03: Path, out: Path, roles: list[str], visits: list[str] 
     ``knees``, if given, keeps only these (participant, image03 visit such as V00, side R/L), e.g. the knees
     3DReasonKnee has grades for (see :func:`reasonknee_knees`). ``subset`` maps a split name to (its knees, how
     many to take), for a small first run: only knees with every wanted series are taken, in a fixed shuffled
-    order, so a larger subset later contains the smaller one. Returns the number of series selected.
+    order, so a larger subset later contains the smaller one. image03 may give a path inside the
+    package instead of an s3 address; ``package_files`` (the file list NDA's tool keeps for the package) is then
+    used to look the address up. Returns the number of series selected.
     """
     want_family = {f for f, r in OAI_FAMILY.items() if r in roles}
     want_visit = {OAI_VISITS.get(v.upper(), v.upper()) for v in visits} if visits else None
@@ -187,6 +189,11 @@ def download_list(image03: Path, out: Path, roles: list[str], visits: list[str] 
             full.sort(key=lambda k: hashlib.md5("/".join(k).encode()).hexdigest())
             keep.update(full[:n])
         uniq = [r for r in uniq if (r["participant"], r["visit"], r["side"]) in keep]
+    if package_files is not None and any(not r["s3"].startswith("s3://") for r in uniq):
+        address = package_addresses(package_files, {_tail(r["s3"]) for r in uniq})
+        for r in uniq:
+            if not r["s3"].startswith("s3://"):
+                r["s3"] = address.get(_tail(r["s3"]), r["s3"])
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.with_suffix(".txt").write_text("".join(r["s3"] + "\n" for r in uniq))
@@ -195,6 +202,30 @@ def download_list(image03: Path, out: Path, roles: list[str], visits: list[str] 
         w.writeheader()
         w.writerows(uniq)
     return len(uniq)
+
+
+def _tail(path: str) -> str:
+    """<participant>/<date>/<series>.tar.gz, which names an OAI archive wherever it is stored."""
+    return "/".join(path.strip().split("/")[-3:])
+
+
+def package_addresses(package_files: Path, wanted: set[str]) -> dict[str, str]:
+    """s3 address of each wanted archive, from NDA's package_file_metadata_<package>.txt."""
+    out = {}
+    with open(package_files, newline="", encoding="utf-8-sig") as fh:
+        reader = csv.reader(fh)
+        header = [h.strip().lower() for h in next(reader)]
+        if "nda_s3_url" not in header:
+            raise ValueError(f"{package_files} has no nda_s3_url column; its columns are {header}")
+        i = header.index("nda_s3_url")
+        j = header.index("download_alias") if "download_alias" in header else i
+        for line in reader:
+            if len(line) <= max(i, j):
+                continue
+            for k in (_tail(line[i]), _tail(line[j])):
+                if k in wanted:
+                    out.setdefault(k, line[i].strip())
+    return out
 
 
 def reasonknee_knees(split_files: list[Path]) -> set[tuple[str, str, str]]:

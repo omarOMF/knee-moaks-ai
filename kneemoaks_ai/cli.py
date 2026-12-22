@@ -250,7 +250,8 @@ def cmd_oai_list(a):
         _log(f"3DReasonKnee has {len(knees)} knees (participant, visit, side) with MOAKS grades")
     elif visits is None:
         visits = ["00M"]
-    n = download_list(Path(a.image03), Path(a.out), roles, visits, knees=knees, subset=subset)
+    n = download_list(Path(a.image03), Path(a.out), roles, visits, knees=knees, subset=subset,
+                      package_files=Path(a.package_files) if a.package_files else None)
     _log(f"{n} series selected: {Path(a.out).with_suffix('.txt')} (addresses for NDA's download tool) "
          f"and {Path(a.out).with_suffix('.csv')}")
 
@@ -337,6 +338,7 @@ def main(argv=None):
     s.add_argument("--series", default="sag_fs,cor,sag_3d")
     s.add_argument("--visits", help="comma-separated, e.g. 00M,12M (default: every visit 3DReasonKnee has, else 00M)")
     s.add_argument("--reasonknee", help="only the knees in 3DReasonKnee's split files (participant, visit, side)")
+    s.add_argument("--package-files", help="NDA's package_file_metadata_<package>.txt, to look up the s3 addresses")
     s.add_argument("--subset", type=int, help="only about this many knees (70%% train, 15%% val, 15%% test), for a first run")
     s.set_defaults(fn=cmd_oai_list)
 
