@@ -160,3 +160,17 @@ def test_soft_tissue_counts_more_and_heat_is_faint_when_not_abnormal():
     heat = heat_for_display(ev, ts, np.array([[0.95, 0.05], [0.2, 0.8]]), {"BML": 0.5, "Meniscus": 0.5})
     assert heat[1].max() == 1.0 and abs(float(heat[0].max()) - 0.1) < 1e-5
     assert int(heat[1].argmax()) == int(ev[1].argmax()) and (heat[1] > 0.3).sum() > 1
+
+
+def test_only_soft_tissue_findings_color_their_whole_part():
+    from types import SimpleNamespace
+
+    from kneemoaks_ai.report import fill_of, part_center
+
+    horn = SEG_INDEX["medial_meniscus_posterior"]
+    seg = np.zeros((10, 10, 10), np.uint8)
+    seg[2:5, 3:6, 4:7] = horn
+    tear = SimpleNamespace(region_key="medial_meniscus_posterior_morphology", category="Meniscus", roi=("medial_meniscus_posterior",))
+    bone = SimpleNamespace(region_key="femur_medial_central_BML", category="BML", roi=("medial_central_femur",))
+    assert fill_of(tear, seg) == [horn] and part_center(seg, [horn]) == [3, 4, 5]
+    assert fill_of(bone, seg) == [] and fill_of(tear, np.zeros_like(seg)) == []

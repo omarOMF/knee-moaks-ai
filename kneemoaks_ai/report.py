@@ -35,6 +35,24 @@ def _kind(t) -> str:
     return "grade"
 
 
+# The part a finding is read in, for soft tissue findings: when the finding is abnormal the page colors this whole part.
+FILL = {"ACL": ["acl"], "PCL": ["pcl"], "Patellar_Tendon": ["patellar_tendon"], "Hoffa-Synovitis": ["hoffa"],
+        "effusion-synovitis": ["effusion"]}
+
+
+def fill_of(t, seg) -> list[int]:
+    """Region numbers to color for target t, or none: bone findings, and parts that are not outlined in this knee."""
+    names = FILL.get(t.region_key) or (list(t.roi) if t.category in ("Meniscus", "Meniscal extrusion") else [])
+    ids = [regions.SEG_INDEX[n] for n in names if n in regions.SEG_INDEX]
+    return ids if ids and np.isin(seg, ids).any() else []
+
+
+def part_center(seg, ids) -> list[int]:
+    """The voxel of the part nearest its middle, so the page opens on it."""
+    v = np.argwhere(np.isin(seg, ids))
+    return [int(x) for x in v[((v - v.mean(0)) ** 2).sum(1).argmin()]]
+
+
 def payload(pred, eval_summary: dict | None = None, note: str = "") -> dict:
     D, H, W = pred.volume.shape
     T, Dp, h, w = pred.heat.shape
@@ -49,6 +67,7 @@ def payload(pred, eval_summary: dict | None = None, note: str = "") -> dict:
     targets = []
     for i, t in enumerate(pred.targets):
         ost = None
+        fill = fill_of(t, pred.regions)
         if t.region_key.lower().endswith("_osteophyte"):
             pf = regions.plugin_field(t.region_key, t.field)
             ost = pf.item_id.split(".", 1)[1] if pf else None
@@ -62,7 +81,8 @@ def payload(pred, eval_summary: dict | None = None, note: str = "") -> dict:
             "p": round(float(pred.p_abnormal[i]), 4),
             "probs": [round(float(x), 4) for x in pred.probs[i, : t.n_classes]],
             "flag": pred.flagged(i),
-            "peak": [int(v) for v in pred.peak(i)],
+            "peak": part_center(pred.regions, fill) if fill and pred.grades[i] > 0 else [int(v) for v in pred.peak(i)],
+            "fill": fill,
             "sub": regions.subregion_code(t.region_key),
             "ost": ost,
             "kind": _kind(t),
@@ -392,7 +412,7 @@ function setup(){
   }
   if (DATA.mode==="regions") $("#foot").innerHTML = "MOAKS subregions drawn on this scan. Pick a region to highlight it and see what MOAKS scores there. Left knees are shown mirrored so medial is always on the same side.";
   else $("#foot").innerHTML = REF ? "OAI MOAKS reference grades with 3DReasonKnee's region masks (nnU-Net, CC BY 4.0). Picking a finding shows the region it is read in. Left knees are shown mirrored so medial is always on the same side." : "Research prototype. Grades are suggestions from a model trained on OAI MOAKS reads, for a trained reader to confirm. Not for clinical use. "+
-    "Heat maps show, for each finding, how much each location added to the predicted grade over normal. Slice spacing "+DATA.spacing+" mm; left knees are shown mirrored so medial is always on the same side.";
+    "For the menisci, ligaments, tendon, Hoffa fat pad and effusion, the whole part is red when it is called abnormal; the red does not mark the exact spot within it. For bone and cartilage, heat maps show how much each location added to the predicted grade over normal. Slice spacing "+DATA.spacing+" mm; left knees are shown mirrored so medial is always on the same side.";
   const sl = $("#slice"); sl.max = D-1; sl.value = st.d; sl.oninput = () => { st.d = +sl.value; draw(); };
   document.querySelectorAll("#layers button").forEach(b => b.onclick = () => {
     const k=b.dataset.k;
@@ -471,11 +491,21 @@ function drawView(v){
     if (st.regions){ const c=R[i]; if (c>0){ const k=COLORS[c]; r=g*0.62+k[0]*0.38; gg=g*0.62+k[1]*0.38; b=g*0.62+k[2]*0.38; } }
     const o=(y*cw+x)*4; px[o]=r; px[o+1]=gg; px[o+2]=b; px[o+3]=255;
   }
+  const t = st.sel>=0 ? DATA.targets[st.sel] : null, part = t && t.fill && t.fill.length>0;
+  if (st.heat && part && t.grade>0) fillPart(v, t.fill);
   v.ctx.putImageData(v.img,0,0);
-  if (st.heat && st.sel>=0) drawHeat(v);
+  if (st.heat && t && !part) drawHeat(v);
   // crosshair
   const [cx,cy]=v.pos(); const c=v.ctx; c.save(); c.strokeStyle="rgba(10,132,255,.55)"; c.lineWidth=Math.max(0.6,cw/420);
   c.setLineDash([3,3]); c.beginPath(); c.moveTo(cx+0.5,0); c.lineTo(cx+0.5,ch); c.moveTo(0,cy+0.5); c.lineTo(cw,cy+0.5); c.stroke(); c.restore();
+}
+function fillPart(v, ids){ // color the whole abnormal part red, with a brighter edge
+  const cw=v.cv.width, ch=v.cv.height, px=v.img.data, isIn=new Uint8Array(256); ids.forEach(k=>isIn[k]=1);
+  const on=(x,y)=>{ if (x<0||y<0||x>=cw||y>=ch) return 0; const [d,h,w]=v.vox(x,y); return isIn[R[(d*H+h)*W+w]]; };
+  for (let y=0;y<ch;y++) for (let x=0;x<cw;x++) if (on(x,y)){
+    const [d,h,w]=v.vox(x,y), g=V[(d*H+h)*W+w], a=(on(x-1,y)&&on(x+1,y)&&on(x,y-1)&&on(x,y+1))?0.5:0.9, o=(y*cw+x)*4;
+    px[o]=g*(1-a)+255*a; px[o+1]=g*(1-a)+59*a; px[o+2]=g*(1-a)+48*a;
+  }
 }
 // menisci, ligaments, synovitis, cysts and bursae come first in the list of main findings
 function soft(t){ return /Menisc|Ligament|Synovitis|Periarticular/.test(t.category) ? 1 : 0; }
@@ -517,7 +547,7 @@ function select(i, jump=true){
 function reliedHTML(t){
   const r=t.relied||{}; const ks=Object.keys(r); if (ks.length<2) return "";
   const nm=k=>(DATA.roleNames&&DATA.roleNames[k])||k;
-  return `<div class="relied">At the strongest evidence, how much each scan counted
+  return `<div class="relied">${t.fill&&t.fill.length?(t.grade>0?"The whole part is colored, not the exact spot.<br>":"Not called abnormal, so nothing is colored.<br>"):""}At the strongest evidence, how much each scan counted
     <div class="bar">${ks.map(k=>`<i style="width:${(r[k]*100).toFixed(1)}%;background:${SCANCOL[k]||'#8E8E93'}"></i>`).join("")}</div>
     <div class="lab">${ks.map(k=>`<span><i class="pip" style="background:${SCANCOL[k]||'#8E8E93'};width:8px;height:8px"></i>${nm(k)} <b>${(r[k]*100).toFixed(0)}%</b></span>`).join("")}</div></div>`;
 }
