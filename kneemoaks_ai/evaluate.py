@@ -9,10 +9,10 @@ import numpy as np
 import pandas as pd
 from torch.utils.data import DataLoader
 
-from . import metrics
+from . import metrics, regions
 from .data import Collate, KneeDataset, load_prepared
 from .model import load_checkpoint
-from .train import pick_device, predict_loader
+from .train import Overlap, pick_device, predict_loader
 
 # Published results on OAI knees, for context. Different target sets and splits: indicative only.
 PUBLISHED = [
@@ -49,7 +49,8 @@ def evaluate(work: Path, checkpoint: Path, out: Path, split: str = "test", devic
     log(f"Evaluating {len(rows)} {split} scans from {rows.participant.nunique()} participants")
     dl = DataLoader(KneeDataset(rows, y, cfg, False), collate_fn=Collate(cfg), batch_size=cfg.batch_size,
                     num_workers=min(cfg.workers, 4))
-    probs, ys, idx = predict_loader(model, dl, dev, cfg.amp)
+    ov = Overlap(len(regions.SEG_CLASSES), dev)
+    probs, ys, idx = predict_loader(model, dl, dev, cfg.amp, ov)
     order = np.argsort(idx)
     probs, ys = probs[order], ys[order]
     thr = extra.get("thresholds", {})
@@ -64,7 +65,8 @@ def evaluate(work: Path, checkpoint: Path, out: Path, split: str = "test", devic
     np.savez_compressed(out / "predictions.npz", probs=probs, y=ys, study_id=rows.study_id.to_numpy())
     result = {"split": split, "scans": int(len(rows)), "participants": int(rows.participant.nunique()),
               "checkpoint": str(checkpoint), "summary": summ, "ci95": ci, "published": PUBLISHED,
-              "readers": readers.to_dict("records"), "readers_source": metrics.READER_SOURCE}
+              "readers": readers.to_dict("records"), "readers_source": metrics.READER_SOURCE,
+              "outlines": ov.dice()}
     (out / "metrics_summary.json").write_text(json.dumps(result, indent=1, default=float))
     (out / "summary.md").write_text(_markdown(result, per))
     _figures(modeled, probs, ys, per, out)
@@ -98,6 +100,12 @@ def _markdown(res: dict, per: pd.DataFrame) -> str:
             f"{_fmt(m['exact_accuracy'], ci.get(f'{cat}|exact_accuracy'))} | {_fmt(m['kappa_lw'])} |"
         )
     lines += ["", "Kappa is averaged over the items with at least one abnormal knee in this set."]
+    if res.get("outlines"):
+        o = res["outlines"]
+        lines += ["", "## Outlines", "", "Overlap (Dice) of the model's outline of each region with the reference one: 1 is the same outline, "
+                  "0 means the model never outlined it. A finding is read from its region, so a region near 0 can't be read well.", "",
+                  "| Region | Overlap |", "|---|---:|"]
+        lines += [f"| {regions.SEG_DISPLAY.get(k, (k,))[0]} | {v:.2f} |" for k, v in sorted(o.items(), key=lambda kv: kv[1])]
     if res.get("readers"):
         lines += ["", "## Agreement with the OAI readers, next to the agreement between two expert readers", "",
                   "Linear-weighted kappa. A model trained on readers' grades should not be expected to agree with a "

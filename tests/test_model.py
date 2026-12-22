@@ -120,3 +120,23 @@ def test_meniscal_horns():
     assert [int(np.unique(seg[1, 1, a:b])[0]) for a, b in ((5, 14), (16, 24), (27, 35))] == [ant, body, post]
     before = seg.copy()
     assert split_meniscus(seg) == {"medial": "mask"} and (seg == before).all()
+
+
+def test_leaving_out_a_small_region_costs_as_much_as_a_large_one():
+    """Cross-entropy alone hardly notices a missing ACL; the overlap term does."""
+    from kneemoaks_ai.regions import SEG_CLASSES
+    from kneemoaks_ai.train import Overlap, region_loss
+
+    n, acl = len(SEG_CLASSES), SEG_INDEX["acl"]
+    seg = torch.zeros(1, 20, 60, 60, dtype=torch.long)
+    seg[:, 2:18, 5:25] = SEG_INDEX["medial_central_femur"]
+    seg[:, 9:11, 30:34, 30:33] = acl  # 24 of 72,000 cells
+    good = torch.nn.functional.one_hot(seg, n).movedim(-1, 1).float() * 8
+    missed = seg.clone()
+    missed[seg == acl] = 0
+    miss = torch.nn.functional.one_hot(missed, n).movedim(-1, 1).float() * 8
+    assert region_loss(miss, seg, 0.0, 0.0) - region_loss(good, seg, 0.0, 0.0) < 0.01
+    assert region_loss(miss, seg, 1.0) - region_loss(good, seg, 1.0) > 0.3
+    ov = Overlap(n, "cpu")
+    ov.add(miss, seg)
+    assert ov.dice()["acl"] == 0 and ov.dice()["medial_central_femur"] == 1 and ov.groups()["ACL"] == 0

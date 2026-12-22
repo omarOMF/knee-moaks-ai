@@ -39,6 +39,8 @@ class Config:
     weight_decay: float = 1e-4
     warmup_epochs: float = 1.0
     seg_weight: float = 0.5
+    dice_weight: float = 1.0  # overlap (Dice) term of the region loss: every region counts the same, however small
+    region_balance: float = 0.5  # a cell of a region weighs 1 / size ** this, so small regions are not skipped
     teacher_regions: float = 0.5  # chance of pooling over the true regions instead of predicted ones
     label_smoothing: float = 0.05
     class_weight_power: float = 0.0  # extra weight for rare grades: 1 / count ** power

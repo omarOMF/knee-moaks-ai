@@ -19,6 +19,57 @@ from .data import Collate, KneeDataset, load_prepared, onehot_regions, to_device
 from .model import KneeMoaksNet, save_checkpoint
 
 
+def region_loss(logits, seg, dice_weight: float = 1.0, balance: float = 0.5):
+    """Weighted cross-entropy over the cells plus one minus the mean Dice overlap of the regions in the batch.
+
+    With every cell counting the same, the femur outweighs the ACL several hundred times and the small regions are
+    left as background at almost no cost. So a cell of region r weighs 1 / size(r) ** balance (0: all the same, 1: all
+    regions the same in total). The Dice term counts each region once and keeps the outlines from growing too
+    large; on its own it cannot start a region the model gives almost no probability."""
+    logits = logits.float()
+    n = logits.shape[1]
+    ok = seg != regions.IGNORE
+    size = torch.bincount(seg[ok], minlength=n).to(logits.dtype)
+    w = torch.where(size > 0, size.clamp_min(1.0) ** -balance, torch.zeros_like(size))
+    ce = F.cross_entropy(logits, seg, weight=w, ignore_index=regions.IGNORE)
+    if dice_weight <= 0:
+        return ce
+    p = logits.softmax(1) * ok.unsqueeze(1)
+    both = torch.zeros(n, dtype=logits.dtype, device=logits.device).index_add_(
+        0, seg[ok], p.gather(1, seg.masked_fill(~ok, 0).unsqueeze(1))[:, 0][ok])
+    dice = ((2 * both + 1) / (p.sum((0, 2, 3, 4)) + size + 1))[1:]
+    here = size[1:] > 0
+    return ce + dice_weight * (1 - dice[here].mean()) if here.any() else ce
+
+
+class Overlap:
+    """Dice overlap of the model's outlines with the reference ones, per region, over a set of knees."""
+
+    GROUPS = {"menisci": "meniscus", "ACL": "acl", "PCL": "pcl", "cartilage": "cartilage"}
+
+    def __init__(self, n: int, dev):
+        self.both, self.sum, self.n = torch.zeros(n, device=dev), torch.zeros(n, device=dev), n
+
+    def add(self, logits, seg):
+        ok = seg != regions.IGNORE
+        p, t = logits.argmax(1)[ok], seg[ok]
+        self.both += torch.bincount(t[p == t], minlength=self.n)
+        self.sum += torch.bincount(p, minlength=self.n) + torch.bincount(t, minlength=self.n)
+
+    def dice(self) -> dict[str, float]:
+        d = (2 * self.both / self.sum.clamp_min(1)).tolist()
+        return {name: d[i] for i, name in enumerate(regions.SEG_CLASSES) if i and self.sum[i] > 0}
+
+    def groups(self) -> dict[str, float]:
+        d = self.dice()
+        out = {"all": float(np.mean(list(d.values())))} if d else {}
+        for g, key in self.GROUPS.items():
+            v = [x for k, x in d.items() if key in k]
+            if v:
+                out[g] = float(np.mean(v))
+        return out
+
+
 def pick_device(name: str | None = None) -> torch.device:
     if name:
         return torch.device(name)
@@ -72,13 +123,15 @@ def grading_loss(logits, y, weights, smoothing: float, is_ordered=None, ordinal_
 
 
 @torch.no_grad()
-def predict_loader(model, loader, device, amp: bool):
+def predict_loader(model, loader, device, amp: bool, overlap: "Overlap | None" = None):
     model.eval()
     probs, ys, idxs = [], [], []
     for batch in loader:
         x = to_device(batch["scans"], device)
         with torch.autocast(device.type, enabled=amp and device.type == "cuda", dtype=torch.bfloat16):
             out = model(x)
+        if overlap is not None:
+            overlap.add(out["seg_logits"], batch["seg"].to(device))
         probs.append(out["logits"].float().softmax(-1).cpu().numpy())
         ys.append(batch["y"].numpy())
         idxs.append(batch["idx"].numpy())
@@ -150,7 +203,7 @@ def train(work: Path, cfg: Config, out: Path, device: str | None = None, log=pri
                 o = model(x, regions_onehot=reg)
             lg = grading_loss(o["logits"], yb, cw, cfg.label_smoothing, steps_of, cfg.ordinal_weight)
             if (seg != regions.IGNORE).any():
-                ls = F.cross_entropy(o["seg_logits"].float(), seg, ignore_index=regions.IGNORE)
+                ls = region_loss(o["seg_logits"], seg, cfg.dice_weight, cfg.region_balance)
             else:
                 ls = lg * 0.0
             loss = lg + cfg.seg_weight * ls
@@ -162,7 +215,9 @@ def train(work: Path, cfg: Config, out: Path, device: str | None = None, log=pri
             tot["seg"] += float(ls.detach())
             n += 1
 
-        probs, ys, _ = predict_loader(model, dl_va, dev, amp)
+        ov = Overlap(n_seg, dev)
+        probs, ys, _ = predict_loader(model, dl_va, dev, amp, ov)
+        g = ov.groups()
         df = metrics.per_target(modeled, probs, ys)
         s = metrics.summary(df)["overall"]
         score = s["auc"] if s["auc"] is not None else s["exact_accuracy"]
@@ -173,13 +228,14 @@ def train(work: Path, cfg: Config, out: Path, device: str | None = None, log=pri
             "val_auc": s["auc"],
             "val_balanced_accuracy": s["balanced_accuracy"],
             "val_exact_accuracy": s["exact_accuracy"],
+            "val_outline_dice": g,
             "seconds": round(time.time() - t0, 1),
         }
         history.append(rec)
         log(
             f"epoch {epoch:>3}/{epochs}  grade loss {rec['loss_grade']:.3f}  seg loss {rec['loss_seg']:.3f}  "
             f"val AUC {_f(s['auc'])}  bal.acc {_f(s['balanced_accuracy'])}  exact {_f(s['exact_accuracy'])}  "
-            f"({rec['seconds']}s)"
+            f"outlines {_f(g.get('all'))} (menisci {_f(g.get('menisci'))}, ACL {_f(g.get('ACL'))})  ({rec['seconds']}s)"
         )
         if score > best:
             best, best_epoch = score, epoch
