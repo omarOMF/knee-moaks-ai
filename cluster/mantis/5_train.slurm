@@ -22,9 +22,9 @@ print("Training will use:", torch.cuda.get_device_name(0))
 PY
 
 if [ -n "${TRIAL:-}" ]; then
-  WORK=$KM_ROOT/work_trial; EPOCHS="--epochs 1"; RUN=$KM_RUNS/trial_$(date +%Y%m%d_%H%M)
+  WORK=$KM_ROOT/work_trial; EPOCHS="--epochs 1"; RUN=$KM_RUNS/trial_$(date +%Y%m%d_%H%M)${SLURM_JOB_ID:+_$SLURM_JOB_ID}
 else
-  WORK=$KM_WORK; EPOCHS=""; RUN=$KM_RUNS/r34_$(date +%Y%m%d_%H%M)
+  WORK=$KM_WORK; EPOCHS=""; RUN=$KM_RUNS/r34_$(date +%Y%m%d_%H%M)${SLURM_JOB_ID:+_$SLURM_JOB_ID}
 fi
 kneemoaks-ai train --work "$WORK" --out "$RUN" --workers "$SLURM_CPUS_PER_TASK" $EPOCHS
 kneemoaks-ai evaluate --work "$WORK" --checkpoint "$RUN/best.pt"
