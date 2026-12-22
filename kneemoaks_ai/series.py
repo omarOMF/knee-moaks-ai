@@ -16,6 +16,7 @@ resampled and registered onto.
 from __future__ import annotations
 
 import csv
+import hashlib
 import os
 import re
 from pathlib import Path
@@ -132,13 +133,16 @@ def oai_roles_for(index: dict, patient: str, date: str, side: str) -> dict[str, 
 
 
 def download_list(image03: Path, out: Path, roles: list[str], visits: list[str] | None = None,
-                  participants: set[str] | None = None, knees: set[tuple[str, str, str]] | None = None) -> int:
+                  participants: set[str] | None = None, knees: set[tuple[str, str, str]] | None = None,
+                  subset: dict[str, tuple[set, int]] | None = None) -> int:
     """From NDA's image03 manifest of the OAI collection, the archives of the wanted series only.
 
     NDA stores OAI images as one archive per series, so there is no need to download whole visits. Writes
     ``<out>.txt`` (one s3 address per line, for NDA's download tool) and ``<out>.csv`` (what each one is).
     ``knees``, if given, keeps only these (participant, image03 visit such as V00, side R/L), e.g. the knees
-    3DReasonKnee has grades for (see :func:`reasonknee_knees`). Returns the number of series selected.
+    3DReasonKnee has grades for (see :func:`reasonknee_knees`). ``subset`` maps a split name to (its knees, how
+    many to take), for a small first run: only knees with every wanted series are taken, in a fixed shuffled
+    order, so a larger subset later contains the smaller one. Returns the number of series selected.
     """
     want_family = {f for f, r in OAI_FAMILY.items() if r in roles}
     want_visit = {OAI_VISITS.get(v.upper(), v.upper()) for v in visits} if visits else None
@@ -173,6 +177,16 @@ def download_list(image03: Path, out: Path, roles: list[str], visits: list[str] 
         if r["s3"] not in seen:
             seen.add(r["s3"])
             uniq.append(r)
+    if subset is not None:
+        have: dict[tuple, set] = {}
+        for r in uniq:
+            have.setdefault((r["participant"], r["visit"], r["side"]), set()).add(r["role"])
+        keep = set()
+        for members, n in subset.values():
+            full = [k for k in members if have.get(k, set()) >= set(roles)]
+            full.sort(key=lambda k: hashlib.md5("/".join(k).encode()).hexdigest())
+            keep.update(full[:n])
+        uniq = [r for r in uniq if (r["participant"], r["visit"], r["side"]) in keep]
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.with_suffix(".txt").write_text("".join(r["s3"] + "\n" for r in uniq))

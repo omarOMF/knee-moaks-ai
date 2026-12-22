@@ -140,3 +140,49 @@ def test_prepare_finds_scans_in_any_folder_layout(run):
         shutil.copytree(d, flat / f"archive_{i:04d}" / "DICOM")
     m = prepare(Sources(data, flat, None, None), cfg, out / "work_flat", workers=1, limit=1, log=lambda *_: None)
     assert (m.status == "ok").all() and (m.scans == "sag_fs,cor,sag_3d").all()
+
+
+def test_subset_download_then_prepare(run):
+    # a small first run: list a few knees, "download" only those, and prepare just them
+    import csv, shutil
+    import pandas as pd
+    from kneemoaks_ai import series
+    from kneemoaks_ai.prepare import split_files
+
+    out, data, cfg, _, _ = run
+    files = split_files(data)
+    src, rows = {}, [["src_subject_id", "visit", "image_description", "image_file"]]
+    idx = series.index_oai_headers(out / "syn" / "OAI")
+    for f in files.values():
+        for r in pd.read_csv(f, dtype=str).to_dict("records"):
+            (pid, visit, side), = series.reasonknee_knees([_one(out, r)])
+            for role, p in series.oai_roles_for(idx, r["patient_id"], r["study_folder"], side).items():
+                url = f"s3://x/{len(src)}.tar.gz"
+                fam = {v: k for k, v in series.OAI_FAMILY.items()}[role]
+                src[url] = p
+                rows.append([pid, visit, f"{fam}_{'RIGHT' if side == 'R' else 'LEFT'}", url])
+    man = out / "image03.txt"
+    with open(man, "w", newline="") as fh:
+        csv.writer(fh, delimiter="\t").writerows(rows)
+    roles = ["sag_fs", "cor", "sag_3d"]
+    def pick(n):
+        sub = {k: (series.reasonknee_knees([f]), n) for k, f in files.items()}
+        series.download_list(man, out / "sub", roles, subset=sub)
+        return (out / "sub.txt").read_text().split()
+    small, big = pick(1), pick(2)
+    assert len(small) == 9 and set(small) < set(big)
+    for i, u in enumerate(small):
+        shutil.copytree(src[u], out / "part_oai" / f"a{i}")
+    for limit in (None, 1):
+        m = prepare(Sources(data, out / "part_oai", None, None), cfg, out / f"work_part{limit}", workers=1, limit=limit,
+                    log=lambda *_: None)
+        ok = m[m.status == "ok"]
+        assert len(ok) == 3 and set(ok.split) == {"train", "val", "test"}
+        assert (ok.scans == "sag_fs,cor,sag_3d").all()
+
+
+def _one(out, row):
+    import pandas as pd
+    p = out / "one_row.csv"
+    pd.DataFrame([row]).to_csv(p, index=False)
+    return p

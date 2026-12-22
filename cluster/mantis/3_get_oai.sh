@@ -12,6 +12,8 @@
 # Detach with Ctrl-b d; reattach later with `tmux attach -t oai`.
 # To start with one visit only (e.g. baseline), put VISITS=00M in front of the command. Running it
 # again later without VISITS downloads the rest, and what is already there is skipped.
+# For a small first run, put SUBSET=300 in front instead: about 300 knees, split 70/15/15 into train,
+# validation and test. Running it later with a larger number, or without it, adds to what is there.
 set -eo pipefail
 PKG=${1:?give the NDA package ID}
 USER_NDA=${2:?give your NDA username}
@@ -24,13 +26,13 @@ IMAGE03=$(find "$KM_ROOT/nda_package" -name 'image03*.txt' | head -1)
 echo "image03: $IMAGE03"
 
 # 2. which archives to fetch: fat-sat sagittal, coronal and DESS of each knee in 3DReasonKnee
-kneemoaks-ai oai-list --image03 "$IMAGE03" --reasonknee "$KM_RK" --out "$KM_ROOT/oai_series" ${VISITS:+--visits $VISITS}
+kneemoaks-ai oai-list --image03 "$IMAGE03" --reasonknee "$KM_RK" --out "$KM_ROOT/oai_series" ${VISITS:+--visits $VISITS} ${SUBSET:+--subset $SUBSET}
 N=$(grep -c '^s3://' "$KM_ROOT/oai_series.txt" || true)
 if [ "$N" -eq 0 ]; then
   echo "No series were selected. Send me the first three lines of $IMAGE03 so the list can be fixed."
   exit 1
 fi
-echo "$N archives to download (we expect about three per knee in 3DReasonKnee)"
+echo "$N archives to download (about three per knee)"
 
 # 3. fetch them (if this stops, run the script again: files already downloaded are skipped), then unpack
 downloadcmd -dp "$PKG" -u "$USER_NDA" -t "$KM_ROOT/oai_series.txt" -d "$KM_ROOT/oai_downloads" -wt 8

@@ -236,15 +236,21 @@ def cmd_oai_list(a):
 
     roles = [r.strip() for r in a.series.split(",")]
     visits = [v.strip() for v in a.visits.split(",")] if a.visits else None
-    knees = None
+    knees = subset = None
+    if a.subset and not a.reasonknee:
+        raise SystemExit("--subset needs --reasonknee")
     if a.reasonknee:
         from .prepare import split_files
 
-        knees = reasonknee_knees(list(split_files(Path(a.reasonknee)).values()))
+        files = split_files(Path(a.reasonknee))
+        knees = reasonknee_knees(list(files.values()))
+        if a.subset:
+            share = {"train": 0.7, "val": 0.15, "test": 0.15}
+            subset = {k: (reasonknee_knees([f]), max(1, round(a.subset * share[k]))) for k, f in files.items() if k in share}
         _log(f"3DReasonKnee has {len(knees)} knees (participant, visit, side) with MOAKS grades")
     elif visits is None:
         visits = ["00M"]
-    n = download_list(Path(a.image03), Path(a.out), roles, visits, knees=knees)
+    n = download_list(Path(a.image03), Path(a.out), roles, visits, knees=knees, subset=subset)
     _log(f"{n} series selected: {Path(a.out).with_suffix('.txt')} (addresses for NDA's download tool) "
          f"and {Path(a.out).with_suffix('.csv')}")
 
@@ -331,6 +337,7 @@ def main(argv=None):
     s.add_argument("--series", default="sag_fs,cor,sag_3d")
     s.add_argument("--visits", help="comma-separated, e.g. 00M,12M (default: every visit 3DReasonKnee has, else 00M)")
     s.add_argument("--reasonknee", help="only the knees in 3DReasonKnee's split files (participant, visit, side)")
+    s.add_argument("--subset", type=int, help="only about this many knees (70%% train, 15%% val, 15%% test), for a first run")
     s.set_defaults(fn=cmd_oai_list)
 
     s = sub.add_parser("oai-unpack", help="unpack the downloaded OAI archives")

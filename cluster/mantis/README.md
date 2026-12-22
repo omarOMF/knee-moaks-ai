@@ -27,6 +27,10 @@ nano cluster/mantis/env.sh        # first line: KM_ROOT=/labs/<your lab>/kneemoa
 * **Step 5 (trial)**: the log shows the seconds one epoch took on the 20 trial knees. From that we can estimate the full run, which is 30 epochs over all the training knees.
 * **Step 5 (full)**: `runs/<run>/eval_test/summary.md` has the results, including the agreement with the OAI readers next to the agreement between two expert readers.
 
+## A small first run
+
+Put `SUBSET=300` in front of the step 3 command to download about 300 knees instead of all of them. Steps 4 and 5 then use only the knees that are there. A later run with a larger number, or without `SUBSET`, adds the rest.
+
 ## Notes
 
 * The repository is private, so `git clone` asks for your GitHub username and a personal access token as the password.

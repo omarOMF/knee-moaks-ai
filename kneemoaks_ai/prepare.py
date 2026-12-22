@@ -167,9 +167,7 @@ def prepare(src: Sources, cfg: Config, out_dir: Path, workers: int = 4, limit: i
     studies = studies_table(src)
     studies = studies[studies.split.isin(splits)]
     studies = studies[studies.study_id.isin(set(df_targets.study_id))]
-    if limit:
-        studies = studies.groupby("split").head(limit)  # keeps every column, including split
-    log(f"  {len(studies)} scans to prepare")
+    log(f"  {len(studies)} scans listed")
 
     series_index = None
     if src.oai_images:
@@ -196,6 +194,13 @@ def prepare(src: Sources, cfg: Config, out_dir: Path, workers: int = 4, limit: i
         dess = dess or found.get("sag_3d")
         others = {k: v for k, v in found.items() if k in cfg.series}
         jobs.append((r, _nifti_path(r, src), dess, others, _mask_path(r, masks), cfg, out_dir))
+    # with a partial download, work only on the knees that are here
+    jobs = [j for j in jobs if j[1] is not None or j[2] is not None or j[3]]
+    if limit:
+        here = studies[studies.study_id.isin({j[0]["study_id"] for j in jobs})]
+        studies = here.groupby("split").head(limit)  # keeps every column, including split
+        jobs = [j for j in jobs if j[0]["study_id"] in set(studies.study_id)]
+    log(f"  {len(jobs)} scans to prepare")
     results = []
     if workers <= 1:
         for i, j in enumerate(jobs, 1):
@@ -210,8 +215,9 @@ def prepare(src: Sources, cfg: Config, out_dir: Path, workers: int = 4, limit: i
                 if i % 25 == 0 or i == len(jobs):
                     log(f"  {i}/{len(jobs)}")
 
-    res = pd.DataFrame(results)
+    res = pd.DataFrame(results, columns=None if results else ["study_id", "status"])
     manifest = studies.merge(res, on="study_id", how="left")
+    manifest["status"] = manifest.status.fillna("image not found")
     manifest.to_csv(out_dir / "manifest.csv", index=False)
     counts = manifest.status.fillna("not attempted").str.split(":").str[0].value_counts()
     log("Prepared: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
