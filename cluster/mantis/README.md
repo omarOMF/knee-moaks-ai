@@ -37,5 +37,5 @@ Put `SUBSET=300` in front of the step 3 command to download about 300 knees inst
 * For step 3, the NDA package needs the image03 table with its associated files ticked. Making the package downloads nothing; the script fetches only the archives we need.
 * `downloadcmd` asks for your NDA password the first time. If it fails with a keyring error, `pip install keyrings.alt` and run it again.
 * By my rough estimate, everything together takes about 1 TB in the lab folder. The downloaded archives in `oai_downloads` are about a third of that and can be deleted once step 4 has finished.
-* Every job on Mantis needs `--qos`, and the scripts set it. The GPU job asks for any one GPU (`--gres=gpu:1`), and both the A100 and the L40S have enough memory.
+* Every job on Mantis needs `--qos`, and the scripts set it. The GPUs are in the `general` partition. The training job asks for an A100; to use an L40S, add `--gres=gpu:L40S:1` to the `sbatch` command.
 * `/scratch` deletes files that have not changed for 90 days, so the data live in the lab folder.

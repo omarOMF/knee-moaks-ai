@@ -1,13 +1,13 @@
 #!/bin/bash
 #SBATCH --job-name=km-train
-#SBATCH --partition=gpu
+#SBATCH --partition=general
 #SBATCH --qos=general
-#SBATCH --gres=gpu:1
+#SBATCH --gres=gpu:A100:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=96G
 #SBATCH --time=7-00:00:00
 #SBATCH --output=%x-%j.log
-# Train on one GPU (Mantis has A100 80 GB and L40S 48 GB; either is enough), then evaluate on the test split.
+# Train on one A100 (the GPUs are in the general partition; for an L40S, submit with --gres=gpu:L40S:1), then evaluate on the test split.
 # First a one-epoch trial on the trial cache:  sbatch --export=ALL,TRIAL=1 cluster/mantis/5_train.slurm
 # Then the full run:                           sbatch cluster/mantis/5_train.slurm
 set -eo pipefail
