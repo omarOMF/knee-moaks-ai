@@ -178,6 +178,19 @@ def predict_prepared(checkpoint: Path, work: Path, study: str, device: str | Non
     return _score(checkpoint, model, cfg, extra, dev, scans, geo, {}, info, {})
 
 
+def heat_for_display(ev, targets, probs, thresholds) -> torch.Tensor:
+    """Evidence (T, D', h, w) as a heat map from 0 to 1: single cells are blended with their neighbours, and a
+    finding the model does not call abnormal stays faint, so that red always means a finding it reports."""
+    k = torch.tensor([1.0, 2.0, 1.0], device=ev.device) / 4
+    k = (k[:, None, None] * k[None, :, None] * k[None, None, :])[None, None]
+    for _ in range(2):
+        ev = F.conv3d(ev.unsqueeze(1), k, padding=1).squeeze(1)
+    heat = ev / ev.flatten(1).amax(1).clamp_min(1e-12).view(-1, 1, 1, 1)
+    p = torch.as_tensor(1.0 - probs[:, 0], device=ev.device, dtype=heat.dtype)
+    t = torch.tensor([thresholds.get(x.name, 0.5) for x in targets], device=ev.device, dtype=heat.dtype)
+    return heat * (p / t.clamp_min(1e-6)).clamp(0.01, 1.0).view(-1, 1, 1, 1)
+
+
 @torch.no_grad()
 def _score(checkpoint, model, cfg, extra, dev, scans, geo, reg, info, descs) -> Prediction:
     from .data import pack, to_device
@@ -187,7 +200,7 @@ def _score(checkpoint, model, cfg, extra, dev, scans, geo, reg, info, descs) -> 
     out = model(to_device(pack([scans], cfg), dev), return_maps=True)
     probs = out["logits"].float().softmax(-1)[0].cpu().numpy()
     ev = out["evidence"][0].float().clamp_min(0)
-    heat = ev / ev.flatten(1).amax(1).clamp_min(1e-12).view(-1, 1, 1, 1)
+    heat = heat_for_display(ev, model.targets, probs, extra.get("thresholds", {}))
     sp = out["seg_probs"].float()
     D, H, W = geo.shape
     full = F.interpolate(sp, size=(D, H, W), mode="trilinear", align_corners=False)

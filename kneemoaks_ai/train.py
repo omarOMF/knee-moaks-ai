@@ -80,9 +80,13 @@ def pick_device(name: str | None = None) -> torch.device:
     return torch.device("cpu")
 
 
-def class_weights(targets, device, power: float = 0.0) -> torch.Tensor:
+def class_weights(targets, device, power: float = 0.0, by_category: dict | None = None) -> torch.Tensor:
     """1 / count ** power per class, normalized to mean 1 over present classes. Power 0: every knee counts the same,
-    so the probabilities follow how common each grade really is."""
+    so the probabilities follow how common each grade really is. by_category multiplies every grade of a kind of
+    finding alike, so it says how much the finding matters without shifting its probabilities."""
+    unknown = set(by_category or {}) - {t.category for t in targets}
+    if unknown:
+        print(f"no finding of this kind is modeled, so its weight is not used: {sorted(unknown)}", flush=True)
     K = max(t.n_classes for t in targets)
     w = torch.zeros(len(targets), K)
     for i, t in enumerate(targets):
@@ -90,7 +94,7 @@ def class_weights(targets, device, power: float = 0.0) -> torch.Tensor:
         wi = torch.where(c > 0, c.clamp_min(1.0) ** -power, torch.zeros_like(c))
         if wi.sum() > 0:
             wi = wi / wi[c > 0].mean()
-        w[i, : t.n_classes] = wi
+        w[i, : t.n_classes] = wi * float((by_category or {}).get(t.category, 1.0))
     return w.to(device)
 
 
@@ -181,7 +185,7 @@ def train(work: Path, cfg: Config, out: Path, device: str | None = None, log=pri
         for g, b in zip(opt.param_groups, base):
             g["lr"] = b * f
 
-    cw, steps_of = class_weights(modeled, dev, cfg.class_weight_power), ordered(modeled, dev)
+    cw, steps_of = class_weights(modeled, dev, cfg.class_weight_power, cfg.category_weights), ordered(modeled, dev)
     n_seg = len(regions.SEG_CLASSES)
     best, best_epoch, step = -1.0, -1, 0
     history = []

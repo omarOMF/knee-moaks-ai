@@ -140,3 +140,23 @@ def test_leaving_out_a_small_region_costs_as_much_as_a_large_one():
     ov = Overlap(n, "cpu")
     ov.add(miss, seg)
     assert ov.dice()["acl"] == 0 and ov.dice()["medial_central_femur"] == 1 and ov.groups()["ACL"] == 0
+
+
+def test_soft_tissue_counts_more_and_heat_is_faint_when_not_abnormal():
+    from types import SimpleNamespace
+
+    from kneemoaks_ai.predict import heat_for_display
+    from kneemoaks_ai.train import class_weights, grading_loss
+
+    ts = [SimpleNamespace(name=n, category=n, n_classes=2, counts=[5, 5]) for n in ("BML", "Meniscus")]
+    w = class_weights(ts, "cpu", 0.0, {"Meniscus": 4})
+    assert torch.allclose(w, torch.tensor([[1.0, 1.0], [4.0, 4.0]]))
+    logits, y = torch.tensor([[[2.0, 0.0], [0.0, 2.0]]]), torch.zeros(1, 2, dtype=torch.long)
+    each = -logits.log_softmax(-1)[0, :, 0]
+    assert torch.allclose(grading_loss(logits, y, w, 0.0), (each[0] + 4 * each[1]) / 5)
+
+    ev = torch.zeros(2, 8, 8, 8)
+    ev[:, 4, 4, 4] = 1.0
+    heat = heat_for_display(ev, ts, np.array([[0.95, 0.05], [0.2, 0.8]]), {"BML": 0.5, "Meniscus": 0.5})
+    assert heat[1].max() == 1.0 and abs(float(heat[0].max()) - 0.1) < 1e-5
+    assert int(heat[1].argmax()) == int(ev[1].argmax()) and (heat[1] > 0.3).sum() > 1

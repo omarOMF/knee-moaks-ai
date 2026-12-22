@@ -9,6 +9,7 @@
 #SBATCH --output=%x-%j.log
 # Train on one A100 (needs about 40 GB of GPU memory, so not an A10), then evaluate on the test split.
 # First on the same knees as the first run:  sbatch --time=12:00:00 --mem=64G --export=ALL,FIRST=1 cluster/mantis/5_train.slurm
+# Add SOFT=1 (--export=ALL,FIRST=1,SOFT=1) to make the menisci and other soft tissue count more.
 # Then the full run:                           sbatch cluster/mantis/5_train.slurm
 set -eo pipefail
 source "${KM_CODE_FULL:-$HOME/knee-moaks-ai-full}/cluster/mantis/env.sh"
@@ -26,6 +27,11 @@ if [ -n "${FIRST:-}" ]; then
 else
   WORK=$KM_WORK; RUN=$KM_RUNS/full_$(date +%Y%m%d_%H%M)${SLURM_JOB_ID:+_$SLURM_JOB_ID}
 fi
-kneemoaks-ai train --work "$WORK" --out "$RUN" --workers "$SLURM_CPUS_PER_TASK"
+EXTRA=()
+if [ -n "${SOFT:-}" ]; then
+  EXTRA+=(--soft-tissue); RUN=${RUN}_soft
+  echo "Each meniscus grade counts 4 times and each other soft tissue grade twice."
+fi
+kneemoaks-ai train --work "$WORK" --out "$RUN" --workers "$SLURM_CPUS_PER_TASK" "${EXTRA[@]}"
 kneemoaks-ai evaluate --work "$WORK" --checkpoint "$RUN/best.pt"
 echo "Results: $RUN/eval_test/summary.md"

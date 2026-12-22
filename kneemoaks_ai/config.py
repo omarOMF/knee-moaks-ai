@@ -44,6 +44,8 @@ class Config:
     teacher_regions: float = 0.5  # chance of pooling over the true regions instead of predicted ones
     label_smoothing: float = 0.05
     class_weight_power: float = 0.0  # extra weight for rare grades: 1 / count ** power
+    # how much each kind of finding counts in training (1 when not listed), e.g. {"Meniscus": 4}
+    category_weights: dict[str, float] = field(default_factory=dict)
     ordinal_weight: float = 1.0  # how much a miss by several grades counts beyond a miss by one
     workers: int = 6
     amp: bool = True

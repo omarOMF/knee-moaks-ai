@@ -61,6 +61,9 @@ def cmd_train(a):
         cfg.epochs = a.epochs
     if a.workers is not None:
         cfg.workers = a.workers
+    if a.soft_tissue:
+        cfg.category_weights = {"Meniscus": 4, "Meniscal extrusion": 4, "Ligaments and tendon": 2, "Synovitis": 2,
+                                "Periarticular": 2}
     train(Path(a.work), cfg, Path(a.out), device=a.device, log=_log)
 
 
@@ -301,6 +304,8 @@ def main(argv=None):
     s.add_argument("--epochs", type=int)
     s.add_argument("--workers", type=int)
     s.add_argument("--device", help="cuda, mps or cpu (default: best available)")
+    s.add_argument("--soft-tissue", action="store_true",
+                   help="count each meniscus grade 4 times and each other soft tissue grade twice")
     s.set_defaults(fn=cmd_train)
 
     s = sub.add_parser("evaluate", help="agreement with the OAI readers on held-out scans")

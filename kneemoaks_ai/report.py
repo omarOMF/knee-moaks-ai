@@ -477,6 +477,8 @@ function drawView(v){
   const [cx,cy]=v.pos(); const c=v.ctx; c.save(); c.strokeStyle="rgba(10,132,255,.55)"; c.lineWidth=Math.max(0.6,cw/420);
   c.setLineDash([3,3]); c.beginPath(); c.moveTo(cx+0.5,0); c.lineTo(cx+0.5,ch); c.moveTo(0,cy+0.5); c.lineTo(cw,cy+0.5); c.stroke(); c.restore();
 }
+// menisci, ligaments, synovitis, cysts and bursae come first in the list of main findings
+function soft(t){ return /Menisc|Ligament|Synovitis|Periarticular/.test(t.category) ? 1 : 0; }
 function heatColor(a){ // transparent -> amber -> red, only the upper part of the range
   const t=Math.max(0,(Math.min(1,a)-0.25)/0.75);
   return [255, Math.round(214-170*t), Math.round(10+20*(1-t)), Math.round(255*0.68*Math.pow(t,0.8))];
@@ -555,7 +557,7 @@ function shortName(t){
   if (k==="ost") return "Ost"; return t.label.split(" · ")[0];
 }
 function buildKeys(){
-  const box=$("#keys"); const list=DATA.targets.map((t,i)=>[t,i]).filter(([t])=>t.flag).sort((a,b)=>b[0].p-a[0].p).slice(0,10);
+  const box=$("#keys"); const list=DATA.targets.map((t,i)=>[t,i]).filter(([t])=>t.flag).sort((a,b)=>soft(b[0])-soft(a[0]) || b[0].p-a[0].p).slice(0,10);
   if (!list.length){ box.appendChild(el("span",{class:"sub",text:"No finding passes its threshold."})); return; }
   for (const [t,i] of list) box.appendChild(el("div",{class:"key",onclick:()=>select(i)},[
     el("span",{class:"pip",style:"background:"+valueColor(t)}), el("span",{text:t.label+" · "+valueText(t)}),
@@ -612,7 +614,7 @@ function buildKnee(){
     SCANS = await Promise.all((DATA.scans||[]).map(async sc => ({...sc, arr: await inflate(sc.data)})));
     if (SCANS.length) V = SCANS[0].arr;
     setup();
-    const first = DATA.targets.map((t,i)=>[t,i]).filter(([t])=>t.flag).sort((a,b)=>b[0].p-a[0].p)[0];
+    const first = DATA.targets.map((t,i)=>[t,i]).filter(([t])=>t.flag).sort((a,b)=>soft(b[0])-soft(a[0]) || b[0].p-a[0].p)[0];
     const startAt = DATA.mode==="regions" ? DATA.targets.findIndex(t=>t.sub==="MFc") : -1;
     if (startAt>=0) select(startAt); else if (first) select(first[1]); else draw();
   } catch(e){ $("#loading").textContent = "Could not open the report data: "+e; return; }
