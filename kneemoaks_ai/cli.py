@@ -112,6 +112,14 @@ def cmd_show(a):
         webbrowser.open(f.resolve().as_uri())
 
 
+def cmd_examples(a):
+    from .examples import write_examples
+
+    f = write_examples(Path(a.checkpoint), Path(a.work), Path(a.out), n=a.n, device=a.device,
+                       eval_summary=_find_eval(Path(a.checkpoint)), log=_log)
+    _log(f"Open {f}")
+
+
 def _unzip(path: Path) -> Path:
     """A folder for a zip (zips inside it are unpacked too)."""
     import tempfile
@@ -319,6 +327,14 @@ def main(argv=None):
     s.add_argument("--out", required=True)
     s.add_argument("--open", action="store_true")
     s.set_defaults(fn=cmd_show)
+
+    s = sub.add_parser("examples", help="web pages of a few test knees: the model's read next to the OAI readers'")
+    s.add_argument("--checkpoint", required=True)
+    s.add_argument("--work", required=True)
+    s.add_argument("--out", required=True)
+    s.add_argument("--n", type=int, default=5)
+    s.add_argument("--device")
+    s.set_defaults(fn=cmd_examples)
 
     s = sub.add_parser("regions", help="MOAKS subregions fitted onto any knee from the atlas (no model)")
     s.add_argument("--input", required=True, help="DICOM folder, a .zip of one, or a NIfTI file")

@@ -186,3 +186,22 @@ def _one(out, row):
     p = out / "one_row.csv"
     pd.DataFrame([row]).to_csv(p, index=False)
     return p
+
+
+def test_examples_match_a_fresh_prediction(run):
+    from kneemoaks_ai.examples import pick, write_examples
+    from kneemoaks_ai.predict import predict_prepared, reference_read
+
+    out, _, _, manifest, ckpt = run
+    f = write_examples(ckpt, out / "work", out / "examples", n=2, device="cpu", log=lambda *_: None)
+    page = f.read_text()
+    sids = pick(out / "work", 2)
+    split = manifest.set_index("study_id").split
+    assert all(split[s] == "test" for s in sids)
+    for i, s in enumerate(sids, 1):
+        assert (out / "examples" / f"knee{i}_model.html").stat().st_size > 50_000
+        assert (out / "examples" / f"knee{i}_readers.html").stat().st_size > 50_000
+        assert f"href='knee{i}_model.html'" in page and s.split("/")[0] not in page
+        p, r = predict_prepared(ckpt, out / "work", s, "cpu"), reference_read(out / "work", s)
+        assert p.volume.shape == r.volume.shape and (p.volume == r.volume).all()
+        assert np.allclose(p.probs.sum(1), 1, atol=1e-3)

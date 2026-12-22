@@ -39,3 +39,7 @@ Put `SUBSET=300` in front of the step 3 command to download about 300 knees inst
 * By my rough estimate, everything together takes about 1 TB in the lab folder. The downloaded archives in `oai_downloads` are about a third of that and can be deleted once step 4 has finished.
 * Every job on Mantis needs `--qos`, and the scripts set it. The GPUs are in the `general` partition. The training job asks for an A100; to use an L40S, add `--gres=gpu:L40S:1` to the `sbatch` command.
 * `/scratch` deletes files that have not changed for 90 days, so the data live in the lab folder.
+
+## Pages to show people
+
+`sbatch cluster/mantis/6_examples.slurm <run folder>` makes web pages of 5 test knees, with the model's read next to the OAI readers' read, and zips them as `knee_examples.zip` in the run folder. Copy the zip to your computer, unzip it and open `index.html`.

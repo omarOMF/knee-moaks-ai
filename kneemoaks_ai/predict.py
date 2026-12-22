@@ -155,6 +155,30 @@ def predict(checkpoint: Path, input_path: Path, side: str | None = None, device:
     images, present, _, geo, reg = imaging.build_volumes(files, list(cfg.series), s, cfg.spacing_mm, tuple(cfg.shape),
                                                          register=cfg.register, log=log)
     info["knee_side"] = "Right" if s == "R" else "Left"
+    return _score(checkpoint, model, cfg, extra, dev, images, present, geo, reg, info, descs)
+
+
+def predict_prepared(checkpoint: Path, work: Path, study: str, device: str | None = None) -> Prediction:
+    """The model's read of a knee that ``prepare`` has already lined up and cached."""
+    import json
+
+    from .data import load_cached, load_prepared
+
+    dev = pick_device(device)
+    model, cfg, _, extra = load_checkpoint(checkpoint, dev)
+    manifest, _, _ = load_prepared(Path(work))
+    row = manifest[manifest.study_id == study].iloc[0]
+    images, present, _ = load_cached(row["file"], len(cfg.series))
+    z = np.load(row["file"])
+    geo = imaging.Geometry.from_dict(json.loads(str(z["geometry"])))
+    info = {"patient_id": str(row["patient_id"]), "study_date": str(row.get("study_folder", "")),
+            "series_description": f"OAI {row.get('time', '')} · model read",
+            "knee_side": "Right" if geo.side == "R" else "Left"}
+    return _score(checkpoint, model, cfg, extra, dev, np.asarray(images), np.asarray(present), geo, {}, info, {})
+
+
+@torch.no_grad()
+def _score(checkpoint, model, cfg, extra, dev, images, present, geo, reg, info, descs) -> Prediction:
     x = torch.from_numpy(images).unsqueeze(0).to(dev)
     pres = torch.from_numpy(present).unsqueeze(0).to(dev)
     out = model(x, pres, return_maps=True)
