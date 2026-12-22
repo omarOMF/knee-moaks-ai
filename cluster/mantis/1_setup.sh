@@ -15,7 +15,8 @@ fi
 conda create -y -n "$KM_ENV" python=3.11
 conda activate "$KM_ENV"
 pip install --upgrade pip
-pip install torch torchvision          # the default wheels include CUDA
+# built for CUDA 12.6: the newest default PyTorch needs a newer NVIDIA driver than Mantis has (CUDA 12.8)
+PIP_CONFIG_FILE=/dev/null pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu126
 pip install -e "$KM_CODE"
 pip install nda-tools huggingface_hub
 

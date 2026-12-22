@@ -14,6 +14,12 @@ set -eo pipefail
 source "${KM_CODE:-$HOME/knee-moaks-ai}/cluster/mantis/env.sh"
 conda activate "$KM_ENV"
 nvidia-smi --query-gpu=name,memory.total --format=csv
+python - <<'PY'
+import sys, torch
+if not torch.cuda.is_available():
+    sys.exit("PyTorch cannot use the GPU on this node, so the job stops here instead of training on the CPU.")
+print("Training will use:", torch.cuda.get_device_name(0))
+PY
 
 if [ -n "${TRIAL:-}" ]; then
   WORK=$KM_ROOT/work_trial; EPOCHS="--epochs 1"; RUN=$KM_RUNS/trial_$(date +%Y%m%d_%H%M)
