@@ -1,6 +1,7 @@
 """Find, convert and standardize knee MRI volumes.
 
-Every volume, in training and at prediction, goes through :func:`standardize`:
+The model reads every scan as it was acquired (:func:`build_scans`): its own slices and pixels, plus the
+mapping from the knee's shared grid. The atlas tools use one volume on that grid (:func:`standardize`):
 
 1. reorient to RAS (nibabel's closest canonical),
 2. mirror left knees so every knee looks like a right knee (medial at low slice index),
@@ -394,63 +395,121 @@ def side_code(knee_side) -> str:
 # ---------------------------------------------------------------- several scans of one knee
 
 
-def build_volumes(
+@dataclass
+class Scan:
+    """One scan as acquired: its own slices and pixels, never resampled onto another scan's grid.
+
+    ``to_scan`` maps a voxel (d, h, w) of the knee's shared grid to this scan's (slice, row, column), alignment
+    included, so features (or a display volume) are looked up in the scan in one step.
+    """
+
+    data: np.ndarray  # (slices, rows, columns) uint8
+    to_scan: np.ndarray  # 4x4
+    slice_mm: float
+
+    def on_grid(self, shape: tuple[int, int, int]) -> np.ndarray:
+        """The scan on the shared grid, for display."""
+        return ndimage.affine_transform(self.data.astype(np.float32), self.to_scan[:3, :3], offset=self.to_scan[:3, 3],
+                                        output_shape=tuple(shape), order=1, mode="constant", cval=0.0).astype(np.uint8)
+
+
+def native_slices(img: nib.Nifti1Image, role: str, side: str, pixel_mm: float, max_size: int):
+    """(volume (slices, rows, columns), its voxel -> RAS affine, slice spacing) with the scan's own slices.
+
+    Rows run superior to inferior. Sagittal slices run medial to lateral with anterior on the left; coronal slices
+    run anterior to posterior with medial on the left (left knees are mirrored). Pixels are kept as acquired
+    when they are within 10% of ``pixel_mm``; otherwise each slice is resampled, in its own plane only.
+    """
+    ras = nib.as_closest_canonical(img)
+    data = np.asanyarray(ras.dataobj)
+    if data.ndim == 4:
+        data = data[..., 0]
+    zooms = np.array(ras.header.get_zooms()[:3], dtype=float)
+    ax = int(np.argmax(zooms)) if zooms.max() > 1.5 * np.median(zooms) else (1 if role == "cor" else 0)
+    order = {0: (0, 2, 1), 1: (1, 2, 0), 2: (2, 1, 0)}[ax]  # slices, rows, columns
+    flip = {0: side == "L", 1: True, 2: True}  # x only for left knees; anterior first; superior first
+    data = np.transpose(data, order)
+    m = np.zeros((4, 4))
+    m[3, 3] = 1.0
+    for new, old in enumerate(order):
+        n = data.shape[new]
+        m[old, new] = -1.0 if flip[old] else 1.0
+        if flip[old]:
+            m[old, 3] = n - 1
+            data = np.flip(data, new)
+    aff = ras.affine @ m
+    vol = np.ascontiguousarray(data).astype(np.float32)
+    px = np.array([zooms[order[1]], zooms[order[2]]])
+    f = pixel_mm / px
+    if (np.abs(f - 1) > 0.1).any():
+        if (f > 1).any():
+            vol = ndimage.gaussian_filter(vol, (0, max(0.0, (f[0] - 1) / 2), max(0.0, (f[1] - 1) / 2)))
+        out = (vol.shape[0], max(1, int(round(vol.shape[1] / f[0]))), max(1, int(round(vol.shape[2] / f[1]))))
+        off = np.array([0, (f[0] - 1) / 2, (f[1] - 1) / 2])  # keep the field of view's edges in place
+        vol = ndimage.affine_transform(vol, np.array([1.0, f[0], f[1]]), offset=off, output_shape=out, order=1, mode="nearest")
+        z = np.diag([1.0, f[0], f[1], 1.0])
+        z[:3, 3] = off
+        aff = aff @ z
+    for k in (1, 2):  # only a scan larger than the network's input loses its outermost pixels
+        extra = vol.shape[k] - max_size
+        if extra > 0:
+            a = extra // 2
+            vol = np.take(vol, range(a, a + max_size), axis=k)
+            t = np.eye(4)
+            t[k, 3] = a
+            aff = aff @ t
+    return vol, aff, float(zooms[ax])
+
+
+def build_scans(
     files: dict[str, Path],
     roles: list[str],
     side: str,
     spacing: float,
     shape: tuple[int, int, int],
+    pixel_mm: float,
+    max_size: int,
     mask_file: Path | None = None,
     mask_role: str = "sag_3d",
     lut: np.ndarray | None = None,
     register: bool = True,
     log=None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, Geometry, dict]:
-    """All scans of one knee on one standardized grid.
+) -> tuple[dict[str, Scan], np.ndarray | None, Geometry, dict]:
+    """All scans of one knee, each as acquired, with its place on the knee's shared grid.
 
-    ``files`` maps role -> NIfTI file. The grid is centred on the first role in ``roles`` that is
-    present (the reference); every other scan is resampled onto it from scanner coordinates and then
-    registered rigidly to it. The mask (drawn on the ``mask_role`` scan) follows that scan's transform.
-
-    Returns images (S, D, H, W) uint8 in ``roles`` order (zeros where missing), present (S,) bool,
-    seg (D, H, W) or None, the geometry, and a dict with the registration results.
+    ``files`` maps role -> NIfTI file. The shared grid is centred on the first role in ``roles`` that is present
+    (the reference). The other scans are lined up with it rigidly. Copies resampled to the grid are used only to
+    estimate that alignment; it is stored in each scan's mapping and no scan is resampled for the model. The mask
+    (drawn on ``mask_role``) is sampled once on the grid, through that scan's alignment.
     """
     from . import register as reg
 
     ref = next((r for r in roles if r in files), None)
     if ref is None:
         raise ValueError(f"none of the scans {roles} is available")
-    ref_img = nib.load(str(files[ref]))
-    geo = standard_grid(ref_img, side, spacing, shape)
-    raw: dict[str, np.ndarray] = {}
-    for r in roles:
-        if r in files:
-            img = ref_img if r == ref else nib.load(str(files[r]))
-            raw[r] = _resample_to(img, geo.affine, shape, order=1)
-    seg = None
-    if mask_file is not None:
-        lab = _resample_to(nib.load(str(mask_file)), geo.affine, shape, order=0).astype(np.int64)
-        seg = np.clip(lab, 0, 255).astype(np.uint8)
+    imgs = {r: nib.load(str(files[r])) for r in roles if r in files}
+    geo = standard_grid(imgs[ref], side, spacing, shape)
     info: dict = {"reference": ref}
-    if register:
-        for r in roles:
-            if r == ref or r not in raw:
+    move = {r: np.eye(4) for r in imgs}
+    if register and len(imgs) > 1:
+        fixed = _resample_to(imgs[ref], geo.affine, shape, order=1)
+        for r in imgs:
+            if r == ref:
                 continue
-            t = reg.rigid(raw[ref], raw[r], spacing)
+            t = reg.rigid(fixed, _resample_to(imgs[r], geo.affine, shape, order=1), spacing)
             info[r] = t.to_dict()
+            move[r] = reg.voxel_matrix(t, spacing)
             if log:
                 log(f"    {r} -> {ref}: {t.shift_mm:.1f} mm, {t.angle_deg:.1f} deg{'' if t.accepted else ' (rejected, scanner coordinates kept)'}")
-            raw[r] = reg.apply(t, raw[r], spacing, order=1)
-            if r == mask_role and seg is not None:
-                seg = reg.apply(t, seg, spacing, order=0)
-    if seg is not None and mask_role not in raw and log:
-        log(f"    the mask was drawn on {mask_role}, which is missing; it stays in scanner coordinates")
-    if seg is not None and lut is not None:
-        seg = lut[seg]
-    images = np.zeros((len(roles), *shape), np.uint8)
-    present = np.zeros(len(roles), bool)
-    for i, r in enumerate(roles):
-        if r in raw:
-            images[i] = scale_intensity(raw[r])
-            present[i] = True
-    return images, present, seg, geo, info
+    scans = {}
+    for r, img in imgs.items():
+        vol, aff, mm = native_slices(img, r, side, pixel_mm, max_size)
+        scans[r] = Scan(scale_intensity(vol), np.linalg.inv(aff) @ geo.affine @ move[r], mm)
+    seg = None
+    if mask_file is not None:
+        if mask_role not in imgs and log:
+            log(f"    the mask was drawn on {mask_role}, which is missing; it stays in scanner coordinates")
+        lab = _resample_to(nib.load(str(mask_file)), geo.affine @ move.get(mask_role, np.eye(4)), shape, order=0)
+        lab = np.clip(lab.astype(np.int64), 0, 255).astype(np.uint8)
+        seg = lut[lab] if lut is not None else lab
+    return scans, seg, geo, info

@@ -52,7 +52,7 @@ def test_lesion_labels_fold_into_their_subregion():
     assert regions.mask_label_to_seg("femur_lateral_anterior_osteophyte") == S["lateral_trochlea_femur"]
     assert regions.mask_label_to_seg("tibia_medial_anterior_cartilage_lesion") == S["tibia_medial_anterior"]
     assert regions.mask_label_to_seg("tibia_subspinous_bml") == S["tibia_subspinous"]
-    assert regions.mask_label_to_seg("medial_meniscus_posterior_morphology") == S["medial_meniscus"]
+    assert regions.mask_label_to_seg("medial_meniscus_posterior_morphology") == S["medial_meniscus_posterior"]
     assert regions.mask_label_to_seg("patella_superior_osteophyte") == regions.IGNORE
 
 

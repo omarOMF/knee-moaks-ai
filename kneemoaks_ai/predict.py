@@ -152,10 +152,11 @@ def predict(checkpoint: Path, input_path: Path, side: str | None = None, device:
     dev = pick_device(device)
     model, cfg, targets, extra = load_checkpoint(checkpoint, dev)
     files, s, info, descs = resolve_inputs(Path(input_path), side, list(cfg.series), log=log)
-    images, present, _, geo, reg = imaging.build_volumes(files, list(cfg.series), s, cfg.spacing_mm, tuple(cfg.shape),
-                                                         register=cfg.register, log=log)
+    found, _, geo, reg = imaging.build_scans(files, list(cfg.series), s, cfg.spacing_mm, tuple(cfg.shape), cfg.pixel_mm,
+                                             cfg.image_size, register=cfg.register, log=log)
+    scans = [found.get(k) for k in cfg.series]
     info["knee_side"] = "Right" if s == "R" else "Left"
-    return _score(checkpoint, model, cfg, extra, dev, images, present, geo, reg, info, descs)
+    return _score(checkpoint, model, cfg, extra, dev, scans, geo, reg, info, descs)
 
 
 def predict_prepared(checkpoint: Path, work: Path, study: str, device: str | None = None) -> Prediction:
@@ -168,25 +169,27 @@ def predict_prepared(checkpoint: Path, work: Path, study: str, device: str | Non
     model, cfg, _, extra = load_checkpoint(checkpoint, dev)
     manifest, _, _ = load_prepared(Path(work))
     row = manifest[manifest.study_id == study].iloc[0]
-    images, present, _ = load_cached(row["file"], len(cfg.series))
+    scans, _ = load_cached(row["file"], cfg.series)
     z = np.load(row["file"])
     geo = imaging.Geometry.from_dict(json.loads(str(z["geometry"])))
     info = {"patient_id": str(row["patient_id"]), "study_date": str(row.get("study_folder", "")),
             "series_description": f"OAI {row.get('time', '')} · model read",
             "knee_side": "Right" if geo.side == "R" else "Left"}
-    return _score(checkpoint, model, cfg, extra, dev, np.asarray(images), np.asarray(present), geo, {}, info, {})
+    return _score(checkpoint, model, cfg, extra, dev, scans, geo, {}, info, {})
 
 
 @torch.no_grad()
-def _score(checkpoint, model, cfg, extra, dev, images, present, geo, reg, info, descs) -> Prediction:
-    x = torch.from_numpy(images).unsqueeze(0).to(dev)
-    pres = torch.from_numpy(present).unsqueeze(0).to(dev)
-    out = model(x, pres, return_maps=True)
+def _score(checkpoint, model, cfg, extra, dev, scans, geo, reg, info, descs) -> Prediction:
+    from .data import pack, to_device
+
+    present = [x is not None for x in scans]
+    images = [x.on_grid(geo.shape) if x is not None else None for x in scans]  # for the viewer only
+    out = model(to_device(pack([scans], cfg), dev), return_maps=True)
     probs = out["logits"].float().softmax(-1)[0].cpu().numpy()
     ev = out["evidence"][0].float().clamp_min(0)
     heat = ev / ev.flatten(1).amax(1).clamp_min(1e-12).view(-1, 1, 1, 1)
     sp = out["seg_probs"].float()
-    D, H, W = images.shape[1:]
+    D, H, W = geo.shape
     full = F.interpolate(sp, size=(D, H, W), mode="trilinear", align_corners=False)
     seg = full.argmax(1)[0].to(torch.uint8).cpu().numpy()
     roles = list(cfg.series)
@@ -225,18 +228,19 @@ def reference_read(work: Path, study: str) -> Prediction:
 
     z = np.load(row["file"])
     roles = [str(r) for r in z["roles"]] if "roles" in z else ["sag_3d"]
-    imgs, present, seg = load_cached(row["file"], len(roles))
+    scans, seg = load_cached(row["file"], roles)
+    cfg = Config.load(Path(work) / "config.yaml")
     if seg is None:
         raise ValueError(f"{row['study_id']} has no region mask")
-    vol = imgs[int(np.argmax(present))]
-    volumes = {r: imgs[i] for i, r in enumerate(roles) if present[i]}
+    volumes = {r: x.on_grid(seg.shape) for r, x in zip(roles, scans) if x is not None}
+    vol = next(iter(volumes.values()))
     geo = imaging.Geometry.from_dict(json.loads(str(z["geometry"])))
     modeled = [t for t in targets if t.modeled]
     yv = y.loc[row["study_id"]] if row["study_id"] in y.index else None
     keep = [t for t in modeled if yv is not None and yv[t.name] >= 0]
     K = max(t.n_classes for t in keep)
     probs = np.zeros((len(keep), K), np.float32)
-    stride, cell = 2, 4
+    stride, cell = cfg.slice_stride, cfg.cell
     D, H, W = vol.shape
     coarse = seg[::stride, cell // 2 :: cell, cell // 2 :: cell]
     att = np.zeros((len(keep), *coarse.shape), np.float16)

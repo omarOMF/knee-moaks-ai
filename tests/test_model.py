@@ -1,10 +1,17 @@
-"""The model's maps: the evidence map is an exact split of the location-dependent part of a grade's score."""
+"""The model: exact evidence maps, looking features up at the right place, missing scans, and memory-light pooling."""
 
+import numpy as np
 import torch
+import torch.nn.functional as F
 
 from kneemoaks_ai.config import Config
+from kneemoaks_ai.data import pack
+from kneemoaks_ai.imaging import Scan
 from kneemoaks_ai.labels import Target
+from kneemoaks_ai.metrics import prevalence_thresholds
 from kneemoaks_ai.model import KneeMoaksNet
+from kneemoaks_ai.regions import SEG_INDEX, roi_of, split_meniscus
+from kneemoaks_ai.train import grading_loss
 
 
 def _targets():
@@ -18,27 +25,34 @@ def _targets():
     ]
 
 
+def _cfg():
+    return Config(spacing_mm=1.0, shape=[16, 64, 64], pixel_mm=1.0, image_size=64, backbone="resnet18", pretrained=False,
+                  width=32, embed=48, series=["sag_fs", "cor", "sag_3d"])
+
+
+def _sag(n=16, step=1.0):
+    m = np.eye(4)
+    m[0, 0] = 1 / step
+    return Scan(np.random.randint(0, 255, (int(n / step), 64, 64), np.uint8), m, step)
+
+
 def test_evidence_sums_to_the_location_terms_and_missing_scans_are_skipped():
     torch.manual_seed(0)
-    cfg = Config(spacing_mm=1.4, shape=[16, 32, 32], backbone="resnet18", pretrained=False, width=32, embed=48,
-                 series=["sag_fs", "cor", "sag_3d"])
-    m = KneeMoaksNet(cfg, _targets()).eval()
+    m = KneeMoaksNet(_cfg(), _targets()).eval()
     with torch.no_grad():
         for p in (m.W, m.M, m.G, m.query):
             p.normal_(0, 0.5)
-        x = torch.randint(0, 255, (2, 3, 16, 32, 32), dtype=torch.uint8)
-        pres = torch.tensor([[1, 0, 1], [1, 0, 0]], dtype=torch.bool)
-        out = m(x, pres, return_maps=True)
-        f, seg, _ = m._features(x, pres)
+        x = pack([[_sag(), None, _sag()], [_sag(), None, None]], m.cfg)
+        out = m(x, return_maps=True)
+        f, seg, _ = m._features(x)
         rp = seg.float().softmax(1)
-        # recompute the logit pieces as forward does
-        import torch.nn.functional as F
-        gm = torch.einsum("gc,bcdhw->bgdhw", m.group_classes, rp)
-        gm = F.max_pool3d(gm, kernel_size=(3, 5, 5), stride=1, padding=(1, 2, 2)).flatten(2)
+        gm = m.region_cells(rp)
         fg = (1.0 - rp[:, 0]).flatten(1).unsqueeze(1)
-        gm = torch.where(gm.sum(-1, keepdim=True) < 1.0, fg.expand_as(gm), gm)
         E = m.proj(f).float().flatten(2)
         glob = (E * fg).sum(-1) / fg.sum(-1).clamp_min(1.0)
+        # the memory-light region maximum equals the plain one
+        plain = torch.stack([(E + torch.log(gm[:, g : g + 1].clamp_min(1e-4)) * 10.0).amax(-1) for g in range(gm.shape[1])], 1)
+        assert torch.allclose(m._region_max(E, gm), plain)
     lg = out["logits"]
     k = 1 + lg[..., 1:].argmax(-1)
     for b in range(2):
@@ -49,5 +63,60 @@ def test_evidence_sums_to_the_location_terms_and_missing_scans_are_skipped():
             assert torch.allclose(out["evidence"][b, t].sum(), diff - rest, atol=1e-3)
     sw = out["series_weights"]
     assert torch.allclose(sw[:, 1], torch.zeros_like(sw[:, 1]))  # coronal absent in both knees
-    assert torch.allclose(sw[1, 0], torch.ones_like(sw[1, 0]))  # second knee: only the fat-suppressed scan
+    assert torch.allclose(sw[1, 0], torch.ones_like(sw[1, 0]))  # second knee: only the fat-sat scan
     assert torch.allclose(sw.sum(1), torch.ones_like(sw.sum(1)))
+
+
+def test_features_are_looked_up_at_the_same_point_of_the_knee():
+    """A feature map that holds its own grid position must come back as the position of the cell that asked for it,
+    for a sagittal scan with thick slices and for a coronal one."""
+    m = KneeMoaksNet(_cfg(), _targets())
+    red = 4
+    sag = np.diag([1 / 3.0, 1.0, 1.0, 1.0])  # 3 mm slices
+    cor = np.array([[0, 0, 1 / 3.0, 0], [0, 1, 0, 0], [1, 0, 0, 0], [0, 0, 0, 1.0]])  # slices along the grid's last axis
+    pts = m._points(m.cfg.cell, m.cfg.slice_stride, "cpu")
+    for a, size in ((sag, (6, 64, 64)), (cor, (22, 64, 16))):
+        inv = torch.tensor(np.linalg.inv(a), dtype=torch.float32)
+        n, h, w = size[0], size[1] // red, size[2] // red
+        ijk = torch.stack(torch.meshgrid(torch.arange(n), torch.arange(h) * red, torch.arange(w) * red, indexing="ij"), -1).float()
+        pos = torch.cat([ijk, torch.ones_like(ijk[..., :1])], -1) @ inv.T
+        f = pos[..., :3].permute(0, 3, 1, 2)
+        with torch.autocast("cpu", dtype=torch.bfloat16):  # as in training: positions must not be rounded
+            v, inside = m._look_up(f, pts, torch.tensor(a), torch.tensor(size).float(), 1, red)
+        got, want = v.permute(0, 2, 3, 1), pts[..., :3]
+        q = pts @ torch.tensor(a).float().T
+        core = ((q[..., :3] >= 0) & (q[..., :3] <= torch.tensor([n - 1, (h - 1) * red, (w - 1) * red]))).all(-1)
+        assert core.float().mean() > 0.5 and inside[core].all()
+        assert torch.allclose(got[core], want[core], atol=1e-3)
+
+
+def test_a_far_miss_costs_more_than_a_near_one():
+    y = torch.tensor([[3]])
+    w = torch.ones(1, 4)
+    near, far = torch.tensor([[[0.0, 0, 5, 0]]]), torch.tensor([[[5.0, 0, 0, 0]]])
+    on = torch.tensor([True])
+    assert torch.isclose(grading_loss(near, y, w, 0.0), grading_loss(far, y, w, 0.0))
+    assert grading_loss(far, y, w, 0.0, on, 1.0) > grading_loss(near, y, w, 0.0, on, 1.0) + 1
+    assert torch.isclose(grading_loss(far, y, w, 0.0, ~on, 1.0), grading_loss(far, y, w, 0.0))
+
+
+def test_cutoffs_call_a_finding_as_often_as_the_readers():
+    p = np.random.default_rng(0).uniform(0, 1, 100)
+    probs = np.zeros((100, 2, 4))
+    probs[:, :, 0] = 1 - p[:, None]
+    thr = prevalence_thresholds(_targets(), probs)
+    assert (p >= thr["femur_medial_central_BML/Size"]).sum() == 40  # 20 of 50 abnormal in training
+
+
+def test_meniscal_horns():
+    assert roi_of("medial_meniscus_anterior_morphology") == ("medial_meniscus_anterior",)
+    assert roi_of("medial_meniscus_body_morphology") == ("medial_meniscus",)
+    assert roi_of("lateral_meniscus_posterior_morphology") == ("lateral_meniscus_posterior",)
+    assert len(roi_of("medial_meniscus_medial_extrusion")) == 3
+    body, ant, post = (SEG_INDEX[f"medial_meniscus{x}"] for x in ("", "_anterior", "_posterior"))
+    seg = np.zeros((4, 4, 40), np.uint8)
+    seg[1:3, 1:3, 5:35] = body
+    assert split_meniscus(seg) == {"medial": "thirds"}
+    assert [int(np.unique(seg[1, 1, a:b])[0]) for a, b in ((5, 14), (16, 24), (27, 35))] == [ant, body, post]
+    before = seg.copy()
+    assert split_meniscus(seg) == {"medial": "mask"} and (seg == before).all()

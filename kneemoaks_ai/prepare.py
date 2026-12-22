@@ -122,22 +122,26 @@ def _prepare_one(args) -> dict:
             files["sag_3d"] = imaging.dicom_to_nifti(dess, base / f"{_stem(row)}.nii.gz")
         for role, folder in (others or {}).items():
             if role in cfg.series and role not in files:
-                files[role] = _to_nifti(folder, base / f"{_stem(row)}_{role}.nii.gz")
+                files[role] = folder if Path(folder).is_file() else _to_nifti(folder, base / f"{_stem(row)}_{role}.nii.gz")
         roles = list(cfg.series)
         if mask is not None and "sag_3d" in files and "sag_3d" not in roles:
             roles.append("sag_3d")  # read only to carry the mask across
         if not any(r in files for r in cfg.series):
             return {"study_id": sid, "status": "image not found"}
         side = imaging.side_code(row["knee_side"])
-        images, present, seg, geo, reg = imaging.build_volumes(
-            files, roles, side, cfg.spacing_mm, tuple(cfg.shape), mask_file=mask, lut=regions.mask_lut(),
-            register=cfg.register,
+        scans, seg, geo, reg = imaging.build_scans(
+            files, roles, side, cfg.spacing_mm, tuple(cfg.shape), cfg.pixel_mm, cfg.image_size, mask_file=mask,
+            lut=regions.mask_lut(), register=cfg.register,
         )
-        images, present = images[: len(cfg.series)], present[: len(cfg.series)]
+        if seg is not None:
+            reg["meniscus_horns"] = regions.split_meniscus(seg)
+        present = np.array([r in scans for r in cfg.series])
         out.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(
             out,
-            images=images,
+            **{f"scan_{r}": scans[r].data for r in cfg.series if r in scans},
+            **{f"map_{r}": scans[r].to_scan for r in cfg.series if r in scans},
+            **{f"mm_{r}": scans[r].slice_mm for r in cfg.series if r in scans},
             present=present,
             roles=np.array(cfg.series),
             seg=seg if seg is not None else np.zeros(0, np.uint8),
@@ -145,16 +149,23 @@ def _prepare_one(args) -> dict:
             registration=json.dumps(reg),
         )
         have = ",".join(r for r, p in zip(cfg.series, present) if p)
-        return {"study_id": sid, "status": "ok" if seg is not None else "ok (no mask)", "file": str(out), "scans": have}
+        return {"study_id": sid, "status": "ok" if seg is not None else "ok (no mask)", "file": str(out), "scans": have,
+                "shift_mm": max([v["shift_mm"] for v in reg.values() if isinstance(v, dict) and "shift_mm" in v], default=0.0),
+                "horns": ",".join(sorted(set(reg.get("meniscus_horns", {}).values())))}
     except Exception as e:  # noqa: BLE001 - report and carry on with the other scans
         return {"study_id": sid, "status": f"error: {e}", "trace": traceback.format_exc(limit=3)}
 
 
 def prepare(src: Sources, cfg: Config, out_dir: Path, workers: int = 4, limit: int | None = None,
-            splits: tuple[str, ...] = ("train", "val", "test"), log=print) -> pd.DataFrame:
+            splits: tuple[str, ...] = ("train", "val", "test"), log=print,
+            from_work: Path | None = None) -> pd.DataFrame:
+    """``from_work``: prepare again exactly the knees another work folder holds, from the images it converted."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    import yaml
+
+    (out_dir / "config.yaml").write_text(yaml.safe_dump(cfg.to_dict(), sort_keys=False))
     log("Reading MOAKS grades from 3DReasonKnee question files…")
     df_targets, stats = labels.read_targets(label_files(src.reasonknee))
     vocab = labels.build_vocabulary(df_targets, min_abnormal=cfg.min_abnormal)
@@ -167,6 +178,10 @@ def prepare(src: Sources, cfg: Config, out_dir: Path, workers: int = 4, limit: i
     studies = studies_table(src)
     studies = studies[studies.split.isin(splits)]
     studies = studies[studies.study_id.isin(set(df_targets.study_id))]
+    if from_work:
+        before = pd.read_csv(Path(from_work) / "manifest.csv", dtype=str)
+        studies = studies[studies.study_id.isin(set(before.study_id[before.status.str.match(r"^(ok|cached)")]))]
+        src = Sources(src.reasonknee, None, Path(from_work) / "nifti", src.masks)
     log(f"  {len(studies)} scans listed")
 
     series_index = None
@@ -193,6 +208,9 @@ def prepare(src: Sources, cfg: Config, out_dir: Path, workers: int = 4, limit: i
                  if role_index else {})
         dess = dess or found.get("sag_3d")
         others = {k: v for k, v in found.items() if k in cfg.series}
+        if from_work:
+            d = Path(from_work) / "nifti" / str(r["patient_id"]) / str(r["time"])
+            others = {k: f for k in cfg.series if k != "sag_3d" and (f := d / f"{_stem(r)}_{k}.nii.gz").exists()}
         jobs.append((r, _nifti_path(r, src), dess, others, _mask_path(r, masks), cfg, out_dir))
     # with a partial download, work only on the knees that are here
     jobs = [j for j in jobs if j[1] is not None or j[2] is not None or j[3]]
@@ -224,6 +242,10 @@ def prepare(src: Sources, cfg: Config, out_dir: Path, workers: int = 4, limit: i
     if "scans" in manifest:
         have = manifest.scans.dropna().value_counts()
         log("Scans per knee: " + ", ".join(f"{k} {v}" for k, v in have.items()))
+    if "shift_mm" in manifest and manifest.shift_mm.notna().any():
+        big = manifest.sort_values("shift_mm", ascending=False).head(5)
+        log("Largest shifts (check these): " + ", ".join(f"{r.study_id} {r.shift_mm:.1f} mm" for r in big.itertuples() if r.shift_mm == r.shift_mm))
+        log("Meniscal horns from: " + ", ".join(f"{k or 'none'} {v}" for k, v in manifest.horns.dropna().value_counts().items()))
     errs = manifest[manifest.status.fillna("").str.startswith("error")]
     if len(errs):
         log("First errors:")

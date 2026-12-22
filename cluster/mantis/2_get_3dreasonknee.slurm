@@ -7,7 +7,7 @@
 #SBATCH --output=%x-%j.log
 # The 3DReasonKnee labels and masks from Hugging Face, then a check of the labels.
 set -eo pipefail
-source "${KM_CODE:-$HOME/knee-moaks-ai}/cluster/mantis/env.sh"
+source "${KM_CODE_FULL:-$HOME/knee-moaks-ai-full}/cluster/mantis/env.sh"
 conda activate "$KM_ENV"
 
 python - <<'PY'

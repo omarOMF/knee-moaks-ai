@@ -7,11 +7,11 @@
 #SBATCH --mem=96G
 #SBATCH --time=7-00:00:00
 #SBATCH --output=%x-%j.log
-# Train on one A100 (the GPUs are in the general partition; for an L40S, submit with --gres=gpu:L40S:1), then evaluate on the test split.
-# First a one-epoch trial on the trial cache:  sbatch --export=ALL,TRIAL=1 cluster/mantis/5_train.slurm
+# Train on one A100 (needs about 40 GB of GPU memory, so not an A10), then evaluate on the test split.
+# First on the same knees as the first run:  sbatch --time=12:00:00 --mem=64G --export=ALL,FIRST=1 cluster/mantis/5_train.slurm
 # Then the full run:                           sbatch cluster/mantis/5_train.slurm
 set -eo pipefail
-source "${KM_CODE:-$HOME/knee-moaks-ai}/cluster/mantis/env.sh"
+source "${KM_CODE_FULL:-$HOME/knee-moaks-ai-full}/cluster/mantis/env.sh"
 conda activate "$KM_ENV"
 nvidia-smi --query-gpu=name,memory.total --format=csv
 python - <<'PY'
@@ -21,11 +21,11 @@ if not torch.cuda.is_available():
 print("Training will use:", torch.cuda.get_device_name(0))
 PY
 
-if [ -n "${TRIAL:-}" ]; then
-  WORK=$KM_ROOT/work_trial; EPOCHS="--epochs 1"; RUN=$KM_RUNS/trial_$(date +%Y%m%d_%H%M)${SLURM_JOB_ID:+_$SLURM_JOB_ID}
+if [ -n "${FIRST:-}" ]; then
+  WORK=$KM_ROOT/work_full_first; RUN=$KM_RUNS/full_first_$(date +%Y%m%d_%H%M)${SLURM_JOB_ID:+_$SLURM_JOB_ID}
 else
-  WORK=$KM_WORK; EPOCHS=""; RUN=$KM_RUNS/r34_$(date +%Y%m%d_%H%M)${SLURM_JOB_ID:+_$SLURM_JOB_ID}
+  WORK=$KM_WORK; RUN=$KM_RUNS/full_$(date +%Y%m%d_%H%M)${SLURM_JOB_ID:+_$SLURM_JOB_ID}
 fi
-kneemoaks-ai train --work "$WORK" --out "$RUN" --workers "$SLURM_CPUS_PER_TASK" $EPOCHS
+kneemoaks-ai train --work "$WORK" --out "$RUN" --workers "$SLURM_CPUS_PER_TASK"
 kneemoaks-ai evaluate --work "$WORK" --checkpoint "$RUN/best.pt"
 echo "Results: $RUN/eval_test/summary.md"

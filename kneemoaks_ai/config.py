@@ -10,9 +10,14 @@ import yaml
 
 @dataclass
 class Config:
-    # standardized volume
+    # each scan is read in its own slices, at this pixel size (kept as acquired when within 10%)
+    pixel_mm: float = 0.36
+    image_size: int = 448  # largest image side; only a larger scan loses its outermost pixels
+    thin_slice_mm: float = 1.0  # scans with thinner slices are read at every second slice (with both neighbours)
+    # the shared grid that lines the scans up and carries the regions: slices (medial->lateral), SI, AP
     spacing_mm: float = 0.7
-    shape: list[int] = field(default_factory=lambda: [160, 192, 192])  # slices (medial->lateral), SI, AP
+    shape: list[int] = field(default_factory=lambda: [160, 232, 232])
+    cell: int = 2  # the model grades from cells of this many grid voxels (1.4 mm)
     # scans read per knee (see series.py); the first one present defines the grid
     series: list[str] = field(default_factory=lambda: ["sag_3d"])
     register: bool = True  # rigidly line up each scan with the reference scan
@@ -22,7 +27,8 @@ class Config:
     # model
     backbone: str = "resnet34"
     pretrained: bool = True
-    slice_stride: int = 2  # one 3-slice window every N slices
+    slice_stride: int = 2  # one layer of cells every N grid slices
+    rim_mm: float = 5.6  # how far outside a region the model may look (osteophytes, extrusion)
     width: int = 128  # feature channels after the backbone
     embed: int = 192  # per-voxel embedding used for pooling
     # training
@@ -35,6 +41,8 @@ class Config:
     seg_weight: float = 0.5
     teacher_regions: float = 0.5  # chance of pooling over the true regions instead of predicted ones
     label_smoothing: float = 0.05
+    class_weight_power: float = 0.0  # extra weight for rare grades: 1 / count ** power
+    ordinal_weight: float = 1.0  # how much a miss by several grades counts beyond a miss by one
     workers: int = 6
     amp: bool = True
     seed: int = 7

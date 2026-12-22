@@ -10,7 +10,7 @@ import pandas as pd
 from torch.utils.data import DataLoader
 
 from . import metrics
-from .data import KneeDataset, load_prepared
+from .data import Collate, KneeDataset, load_prepared
 from .model import load_checkpoint
 from .train import pick_device, predict_loader
 
@@ -47,7 +47,7 @@ def evaluate(work: Path, checkpoint: Path, out: Path, split: str = "test", devic
     if len(rows) == 0:
         raise RuntimeError(f"no prepared scans in split {split!r}")
     log(f"Evaluating {len(rows)} {split} scans from {rows.participant.nunique()} participants")
-    dl = DataLoader(KneeDataset(rows, y, cfg, False, cfg.slice_stride), batch_size=cfg.batch_size,
+    dl = DataLoader(KneeDataset(rows, y, cfg, False), collate_fn=Collate(cfg), batch_size=cfg.batch_size,
                     num_workers=min(cfg.workers, 4))
     probs, ys, idx = predict_loader(model, dl, dev, cfg.amp)
     order = np.argsort(idx)
@@ -88,15 +88,16 @@ def _markdown(res: dict, per: pd.DataFrame) -> str:
         "",
         f"{res['scans']} scans from {res['participants']} participants, none of whom were seen in training.",
         "",
-        "| Category | Targets | AUC (95% CI) | Balanced accuracy | Exact grade | Weighted kappa |",
+        "| Category | Targets | AUC (95% CI) | Balanced accuracy | Exact grade | Kappa (linear) |",
         "|---|---:|---|---|---|---|",
     ]
     for cat, m in sorted(s.items(), key=lambda kv: (kv[0] != "overall", kv[0])):
         lines.append(
             f"| {'**All**' if cat == 'overall' else cat} | {m['targets']} | {_fmt(m['auc'], ci.get(f'{cat}|auc'))} | "
             f"{_fmt(m['balanced_accuracy'], ci.get(f'{cat}|balanced_accuracy'))} | "
-            f"{_fmt(m['exact_accuracy'], ci.get(f'{cat}|exact_accuracy'))} | {_fmt(m['kappa_qw'])} |"
+            f"{_fmt(m['exact_accuracy'], ci.get(f'{cat}|exact_accuracy'))} | {_fmt(m['kappa_lw'])} |"
         )
+    lines += ["", "Kappa is averaged over the items with at least one abnormal knee in this set."]
     if res.get("readers"):
         lines += ["", "## Agreement with the OAI readers, next to the agreement between two expert readers", "",
                   "Linear-weighted kappa. A model trained on readers' grades should not be expected to agree with a "
@@ -109,11 +110,11 @@ def _markdown(res: dict, per: pd.DataFrame) -> str:
     lines += ["", "Published results on OAI knees (different target sets and splits, so indicative only):", ""]
     for p in res["published"]:
         lines.append(f"* {p['study']}: {p['metric']} {p['value']:.3f}")
-    lines += ["", "## Per target", "", "| Target | n | Abnormal | AUC | Bal. acc | Exact | QW kappa |", "|---|---:|---:|---|---|---|---|"]
+    lines += ["", "## Per target", "", "| Target | n | Abnormal | AUC | Bal. acc | Exact | Kappa (linear) |", "|---|---:|---:|---|---|---|---|"]
     for r in per.sort_values(["category", "target"]).to_dict("records"):
         lines.append(
             f"| {r['label']} | {r['n']} | {r['n_abnormal']} | {_fmt(r['auc'])} | {_fmt(r['balanced_accuracy'])} | "
-            f"{_fmt(r['exact_accuracy'])} | {_fmt(r['kappa_qw'])} |"
+            f"{_fmt(r['exact_accuracy'])} | {_fmt(r['kappa_lw'])} |"
         )
     return "\n".join(lines) + "\n"
 

@@ -2,6 +2,9 @@
 series: [sag_fs, sag_3d]   # synthetic knees: fat-suppressed and DESS
 spacing_mm: 1.4
 shape: [48, 96, 96]
+pixel_mm: 1.4
+image_size: 128
+thin_slice_mm: 2.0
 backbone: resnet18
 pretrained: false
 width: 64

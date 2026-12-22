@@ -93,3 +93,21 @@ def apply(t: Rigid | None, vol: np.ndarray, spacing: float, order: int = 1) -> n
     out = sitk.Resample(img, img, e, interp, 0.0, sitk.sitkFloat32)
     arr = sitk.GetArrayFromImage(out)
     return arr.astype(vol.dtype) if order == 0 else arr
+
+
+def voxel_matrix(t: Rigid | None, spacing: float) -> np.ndarray:
+    """The transform as a 4x4 matrix on grid voxels (d, h, w): where a point of the reference lies in the moving scan."""
+    m = np.eye(4)
+    if t is None or not t.accepted:
+        return m
+    import SimpleITK as sitk
+
+    e = sitk.Euler3DTransform()
+    e.SetCenter(t.center)
+    e.SetParameters(t.params)
+    o = np.array(e.TransformPoint((0.0, 0.0, 0.0)))
+    cols = [np.array(e.TransformPoint(tuple(float(k == j) for k in range(3)))) - o for j in range(3)]
+    a = np.stack(cols, 1)[::-1, ::-1]  # SimpleITK orders x, y, z = w, h, d
+    m[:3, :3] = a
+    m[:3, 3] = o[::-1] / spacing
+    return m

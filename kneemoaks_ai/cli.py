@@ -46,11 +46,11 @@ def cmd_prepare(a):
     cfg = Config.load(a.config)
     src = Sources(Path(a.reasonknee), Path(a.oai) if a.oai else None, Path(a.nifti) if a.nifti else None,
                   Path(a.masks) if a.masks else None)
-    if not (src.oai_images or src.nifti):
+    if not (src.oai_images or src.nifti or a.from_work):
         sys.exit("give --oai (DICOM image packages) or --nifti (converted images)")
     splits = tuple(s.strip() for s in a.splits.split(","))
-    prepare(src, cfg, Path(a.out), workers=a.workers, limit=a.limit, splits=splits, log=_log)
-    Path(a.out, "config.yaml").write_text(Path(a.config).read_text() if a.config else "")
+    prepare(src, cfg, Path(a.out), workers=a.workers, limit=a.limit, splits=splits, log=_log,
+            from_work=Path(a.from_work) if a.from_work else None)
 
 
 def cmd_train(a):
@@ -291,6 +291,7 @@ def main(argv=None):
     s.add_argument("--workers", type=int, default=4)
     s.add_argument("--limit", type=int, help="at most this many scans per split (for a quick trial)")
     s.add_argument("--splits", default="train,val,test")
+    s.add_argument("--from-work", help="prepare again the same knees as this work folder, from the images it converted")
     s.set_defaults(fn=cmd_prepare)
 
     s = sub.add_parser("train", help="train the model")

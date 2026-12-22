@@ -78,24 +78,21 @@ def _kappa(y, pred) -> float:
     return float(cohen_kappa_score(y, pred))
 
 
-def youden_thresholds(targets: list[Target], probs: np.ndarray, y: np.ndarray) -> dict[str, float]:
-    """Per target, the P(abnormal) cut that maximizes sensitivity + specificity (on validation)."""
+def prevalence_thresholds(targets: list[Target], probs: np.ndarray) -> dict[str, float]:
+    """Per target, the P(abnormal) cut at which the model calls a finding as often as the readers did in training.
+
+    It needs no validation labels, so it does not chase the few abnormal knees a small validation set has, and
+    the model neither over- nor under-calls on average."""
     out = {}
     for j, t in enumerate(targets):
-        m = y[:, j] >= 0
-        ab = (y[m, j] > 0).astype(int)
-        if m.sum() == 0 or ab.sum() == 0 or ab.sum() == len(ab):
-            out[t.name] = 0.5
-            continue
-        p = 1.0 - probs[m, j, 0]
-        cands = np.unique(np.quantile(p, np.linspace(0.01, 0.99, 99)))
-        best, best_t = -1.0, 0.5
-        for c in cands:
-            pred = (p >= c).astype(int)
-            j_ = _balanced_acc(ab, pred)
-            if j_ > best:
-                best, best_t = j_, float(c)
-        out[t.name] = best_t
+        p = np.sort(1.0 - probs[:, j, 0])[::-1].astype(float)
+        m = int(round(len(p) * sum(t.counts[1:]) / max(1, sum(t.counts))))
+        if m >= len(p):
+            out[t.name] = float(p[-1])
+        elif m == 0:  # rarer than one knee in this set: only a knee that stands out from all of them
+            out[t.name] = min(0.5, float(np.nextafter(p[0], 1.0)))
+        else:
+            out[t.name] = float((p[m - 1] + p[m]) / 2)
     return out
 
 
@@ -108,13 +105,14 @@ def summary(df: pd.DataFrame) -> dict:
 
 
 def _means(g: pd.DataFrame) -> dict:
+    k = g[g.n_abnormal > 0] if "n_abnormal" in g else g  # kappa says nothing where no knee is abnormal
     return {
         "targets": int(len(g)),
         "auc": float(np.nanmean(g.auc)) if g.auc.notna().any() else None,
         "balanced_accuracy": float(np.nanmean(g.balanced_accuracy)) if g.balanced_accuracy.notna().any() else None,
         "exact_accuracy": float(np.nanmean(g.exact_accuracy)),
-        "kappa_qw": float(np.nanmean(g.kappa_qw)) if g.kappa_qw.notna().any() else None,
-        "kappa_lw": float(np.nanmean(g.kappa_lw)) if "kappa_lw" in g and g.kappa_lw.notna().any() else None,
+        "kappa_qw": float(np.nanmean(k.kappa_qw)) if k.kappa_qw.notna().any() else None,
+        "kappa_lw": float(np.nanmean(k.kappa_lw)) if "kappa_lw" in k and k.kappa_lw.notna().any() else None,
     }
 
 

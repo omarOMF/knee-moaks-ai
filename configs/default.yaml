@@ -1,7 +1,8 @@
-# One modern NVIDIA GPU (24 GB or more). OAI fat-suppressed sagittal, coronal and DESS, on a 0.7 mm grid of 160 x 192 x 192.
-series: [sag_fs, cor, sag_3d]   # fat-suppressed sagittal first: it defines the grid
+# One A100 (80 GB). Fat-sat sagittal, coronal and DESS, each read in its own slices at full resolution (0.36 mm).
+series: [sag_fs, cor, sag_3d]   # fat-sat sagittal first: the others are lined up to it
 spacing_mm: 0.7
-shape: [160, 192, 192]
+shape: [160, 232, 232]      # grid that lines the scans up; the model reads the scans themselves
+pixel_mm: 0.36
 backbone: resnet34
 pretrained: true
 slice_stride: 2

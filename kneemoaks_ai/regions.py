@@ -110,6 +110,11 @@ SEG_CLASSES: list[str] = [
     "tibia_cartilage",
     "effusion",
     "hoffa",
+    # "medial_meniscus" and "lateral_meniscus" above are the bodies
+    "medial_meniscus_anterior",
+    "medial_meniscus_posterior",
+    "lateral_meniscus_anterior",
+    "lateral_meniscus_posterior",
 ]
 SEG_INDEX = {n: i for i, n in enumerate(SEG_CLASSES)}
 IGNORE = 255
@@ -131,8 +136,12 @@ SEG_DISPLAY = {
     "tibia_lateral_central": ("Lateral tibia, central", "#4CC3B0"),
     "tibia_lateral_posterior": ("Lateral tibia, posterior", "#38A896"),
     "tibia_subspinous": ("Tibia, subspinous", "#A2E8DD"),
-    "medial_meniscus": ("Medial meniscus", "#FFD60A"),
-    "lateral_meniscus": ("Lateral meniscus", "#FFE45C"),
+    "medial_meniscus": ("Medial meniscus, body", "#FFD60A"),
+    "lateral_meniscus": ("Lateral meniscus, body", "#FFE45C"),
+    "medial_meniscus_anterior": ("Medial meniscus, anterior horn", "#FFB300"),
+    "medial_meniscus_posterior": ("Medial meniscus, posterior horn", "#C79A00"),
+    "lateral_meniscus_anterior": ("Lateral meniscus, anterior horn", "#FFC94D"),
+    "lateral_meniscus_posterior": ("Lateral meniscus, posterior horn", "#D8B23A"),
     "acl": ("ACL", "#FF9F0A"),
     "pcl": ("PCL", "#FF7A00"),
     "patellar_tendon": ("Patellar tendon", "#FFB340"),
@@ -154,9 +163,9 @@ def mask_label_to_seg(name: str) -> int:
         return SEG_INDEX["hoffa"]
     if name in SEG_INDEX:
         return SEG_INDEX[name]
-    m = re.match(r"(lateral|medial)_meniscus", name)
+    m = re.match(r"(lateral|medial)_meniscus(_anterior|_posterior)?", name)
     if m:
-        return SEG_INDEX[f"{m.group(1)}_meniscus"]
+        return SEG_INDEX[f"{m.group(1)}_meniscus{m.group(2) or ''}"]
     m = re.match(r"femur_(medial|lateral)_(trochlea|anterior|central|posterior)_", name)
     if m:
         return SEG_INDEX[f"{m.group(1)}_{_FEMUR_PART[m.group(2)]}_femur"]
@@ -183,6 +192,32 @@ def mask_lut():
     for k, v in MASK_TO_SEG.items():
         lut[k] = v
     return lut
+
+
+def split_meniscus(seg):
+    """Give every meniscus an anterior horn, body and posterior horn, on the shared grid (last axis: anterior to
+    posterior). Horns the mask already marks are kept. A meniscus marked as one piece is divided into thirds of its
+    front-to-back length. Returns {"medial": "mask" | "thirds", ...}."""
+    import numpy as np
+
+    how = {}
+    for side in ("medial", "lateral"):
+        body, ant, post = (SEG_INDEX[f"{side}_meniscus{x}"] for x in ("", "_anterior", "_posterior"))
+        whole = np.isin(seg, (body, ant, post))
+        n = int(whole.sum())
+        if n == 0:
+            continue
+        if min((seg == ant).sum(), (seg == post).sum()) >= 0.08 * n:
+            how[side] = "mask"
+            continue
+        w = np.nonzero(whole)[-1]
+        lo, hi = np.percentile(w, [1, 99])
+        a, b = lo + (hi - lo) / 3, lo + 2 * (hi - lo) / 3
+        pos = np.arange(seg.shape[-1])
+        part = np.where(pos < a, ant, np.where(pos > b, post, body)).astype(seg.dtype)
+        seg[whole] = np.broadcast_to(part, seg.shape)[whole]
+        how[side] = "thirds"
+    return how
 
 
 # ---------------------------------------------------------------- targets
@@ -212,9 +247,14 @@ def roi_of(region_key: str) -> tuple[str, ...]:
     if m:
         s = m.group(1)
         return (f"tibia_{s}_anterior", f"tibia_{s}_central", f"tibia_{s}_posterior")
-    m = re.match(r"(medial|lateral)_meniscus", k)
+    m = re.match(r"(medial|lateral)_meniscus(?:_(anterior|body|posterior|medial|lateral)_(morphology|extrusion))?", k)
     if m:
-        return (f"{m.group(1)}_meniscus",)
+        body, ant, post = (f"{m.group(1)}_meniscus{x}" for x in ("", "_anterior", "_posterior"))
+        if m.group(3) == "morphology":
+            return ({"anterior": ant, "body": body, "posterior": post}[m.group(2)],)
+        if m.group(3) == "extrusion" and m.group(2) == "anterior":
+            return (ant, body)
+        return (body, ant, post)
     if k == "acl" or k.startswith("acl_"):
         return ("acl",)
     if k == "pcl" or k.startswith("pcl_"):

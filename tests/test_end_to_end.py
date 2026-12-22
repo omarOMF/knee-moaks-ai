@@ -28,6 +28,7 @@ def run(tmp_path_factory):
     out = tmp_path_factory.mktemp("e2e")
     cfg = Config.load(None)
     cfg.spacing_mm, cfg.shape = 1.4, [48, 96, 96]
+    cfg.pixel_mm, cfg.image_size, cfg.thin_slice_mm = 1.4, 128, 2.0
     cfg.backbone, cfg.pretrained, cfg.width, cfg.embed = "resnet18", False, 32, 48
     cfg.epochs, cfg.batch_size, cfg.workers, cfg.amp, cfg.min_abnormal = 2, 2, 0, False, 2
     cfg.series = ["sag_fs", "cor", "sag_3d"]
@@ -38,27 +39,59 @@ def run(tmp_path_factory):
 
 
 def test_prepare_aligns_masks_with_images(run):
-    out, _, _, manifest, _ = run
+    from kneemoaks_ai.data import load_cached
+
+    out, _, cfg, manifest, _ = run
     assert (manifest.status == "ok").all()
     assert (manifest.scans == "sag_fs,cor,sag_3d").all()
     for f in manifest.file:
-        z = np.load(f)
-        imgs, seg = z["images"], z["seg"]
-        assert imgs.shape == (3, 48, 96, 96) and seg.shape == (48, 96, 96) and z["present"].all()
-        # the mask was drawn on DESS; after registration it must fit the fat-suppressed scan (the grid) too.
+        scans, seg = load_cached(f, cfg.series)
+        assert seg.shape == (48, 96, 96)
+        imgs = [x.on_grid(seg.shape) for x in scans]
+        # the mask was drawn on DESS; after registration it must fit the fat-sat scan (the grid) too.
         # Cartilage is brighter than marrow on both; medians, so lesions drawn into the marrow don't decide it.
         marrow_t = np.isin(seg, [regions.SEG_INDEX[f"tibia_medial_{p}"] for p in ("anterior", "central", "posterior")])
         for k in (0, 2):
-            img = imgs[k]
-            cart = np.median(img[seg == regions.SEG_INDEX["tibia_cartilage"]])
-            assert cart > np.median(img[marrow_t]) + 40, "cartilage should lie where the mask says it does"
-        # marrow is dark on the fat-suppressed scan and bright on the coronal one
+            cart = np.median(imgs[k][seg == regions.SEG_INDEX["tibia_cartilage"]])
+            assert cart > np.median(imgs[k][marrow_t]) + 40, "cartilage should lie where the mask says it does"
+        # marrow is dark on the fat-sat scan and bright on the coronal one
         marrow = seg == regions.SEG_INDEX["medial_central_femur"]
         assert imgs[1][marrow].mean() > imgs[0][marrow].mean() + 60
         # medial always at low slice index, whichever knee it is
         med = np.argwhere(seg == regions.SEG_INDEX["medial_central_femur"])[:, 0].mean()
         lat = np.argwhere(seg == regions.SEG_INDEX["lateral_central_femur"])[:, 0].mean()
         assert med < lat
+        # each meniscus has its three parts, in order from front to back
+        for side in ("medial", "lateral"):
+            w = [np.argwhere(seg == regions.SEG_INDEX[f"{side}_meniscus{x}"])[:, 2].mean() for x in ("_anterior", "", "_posterior")]
+            assert w[0] < w[1] < w[2]
+
+
+def test_scans_keep_their_own_slices_and_edges(run):
+    """The cache holds every slice and pixel of the NIfTI files; the coronal is stored from the front."""
+    import nibabel as nib
+    from kneemoaks_ai.data import load_cached
+    from kneemoaks_ai.imaging import Geometry, native_slices
+
+    out, _, cfg, manifest, _ = run
+    for row in manifest.head(4).to_dict("records"):
+        scans, _ = load_cached(row["file"], cfg.series)
+        geo = Geometry.from_dict(json.loads(str(np.load(row["file"])["geometry"])))
+        d = out / "work" / "nifti" / row["patient_id"] / row["time"]
+        stem = f"{row['study_folder']}_{row['series_folder']}_{row['knee_side']}"
+        for x, name, ax in zip(scans, (f"{stem}_sag_fs", f"{stem}_cor", stem), (0, 1, 0)):
+            img = nib.as_closest_canonical(nib.load(d / f"{name}.nii.gz"))
+            z = img.header.get_zooms()
+            assert x.data.shape[0] == img.shape[ax]
+            fov = [z[2] * img.shape[2], (z[1] if ax == 0 else z[0]) * img.shape[1 if ax == 0 else 0]]
+            assert np.allclose(np.array(x.data.shape[1:]) * cfg.pixel_mm, fov, atol=cfg.pixel_mm * 1.1)
+            # a scan voxel and its image voxel are the same point in the scanner
+            vol, aff, _ = native_slices(img, "cor" if ax == 1 else "sag_fs", geo.side, z[2], 1024)
+            p = np.array([vol.shape[0] // 2, vol.shape[1] // 3, vol.shape[2] // 3, 1])
+            ijk = np.linalg.inv(img.affine) @ aff @ p
+            assert np.allclose(ijk, ijk.round(), atol=1e-4)
+            i, j, k = ijk.round().astype(int)[:3]
+            assert vol[tuple(p[:3])] == np.asanyarray(img.dataobj)[i, j, k]
 
 
 def test_evaluate_writes_tables(run):
@@ -208,3 +241,13 @@ def test_examples_are_sorted_by_agreement(run):
     names = sorted(x.name for x in (out / "examples").glob("knee*_model.html"))
     assert [n.split("_")[1] for n in names] == [f"{100 * a:.0f}pct" for a in sorted(want, reverse=True)]
     assert all(f"href='{n}'" in page for n in names) and not list((out / "examples").glob("tmp*"))
+
+
+def test_prepare_again_the_same_knees(run):
+    out, data, cfg, _, _ = run
+    first = prepare(Sources(data, out / "syn" / "OAI", None, None), cfg, out / "work_a", workers=1, limit=1, log=lambda *_: None)
+    again = prepare(Sources(data, None, None, None), cfg, out / "work_b", workers=1, log=lambda *_: None, from_work=out / "work_a")
+    assert set(again.study_id) == set(first.study_id[first.status == "ok"]) and (again.status == "ok").all()
+    a, b = (np.load(m.set_index("study_id").file[again.study_id[0]]) for m in (first, again))
+    assert all((a[k] == b[k]).all() for k in ("scan_cor", "scan_sag_3d", "seg"))
+    assert np.allclose(a["map_cor"], b["map_cor"], atol=1e-3)  # the alignment search rounds differently from run to run

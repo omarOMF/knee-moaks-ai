@@ -39,6 +39,9 @@ def payload(pred, eval_summary: dict | None = None, note: str = "") -> dict:
     D, H, W = pred.volume.shape
     T, Dp, h, w = pred.heat.shape
     att = np.clip(pred.heat.astype(np.float32) * 255.0, 0, 255).astype(np.uint8)
+    if h > 64 and h % 2 == 0 and w % 2 == 0:  # keep the page small: the strongest of each 2 x 2 cells
+        att = att.reshape(T, Dp, h // 2, 2, w // 2, 2).max((3, 5))
+        h, w = h // 2, w // 2
     seg_classes = []
     for name in regions.SEG_CLASSES:
         label, color = regions.SEG_DISPLAY.get(name, ("Background", "#000000"))

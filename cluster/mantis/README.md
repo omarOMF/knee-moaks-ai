@@ -1,35 +1,18 @@
-# Running on Mantis (UConn Health)
+# Running the full-detail version on Mantis
 
-There are five steps, and each script says at the top how to run it. Before the first step, log in, get the code, and set your lab folder in `env.sh`:
+This branch reads each scan at its own resolution. It sits next to the first version and uses the same downloads, so steps 1 to 3 (setup, 3DReasonKnee, OAI) don't have to be repeated.
 
 ```bash
-ssh <CAM user>@mantis.hpc.cam.uchc.edu
-git clone -b multi-sequence https://github.com/omarOMF/knee-moaks-ai.git ~/knee-moaks-ai
-cd ~/knee-moaks-ai
-nano cluster/mantis/env.sh        # first line: KM_ROOT=/labs/<your lab>/kneemoaks
+git clone -b full-detail https://github.com/omarOMF/knee-moaks-ai.git ~/knee-moaks-ai-full
+cd ~/knee-moaks-ai-full
 ```
 
-| Step | What it does | How to run it |
+| Step | First, on the same knees as the first run | Then, on everything |
 |---|---|---|
-| 1 | Installs Python, the packages and the ImageNet weights | `srun --qos=general --mem=16gb --cpus-per-task=4 --pty bash`, then `bash cluster/mantis/1_setup.sh` |
-| 2 | Downloads the 3DReasonKnee grades and masks (about 3 GB) | `sbatch cluster/mantis/2_get_3dreasonknee.slurm` |
-| 3 | Downloads the OAI scans of the knees 3DReasonKnee grades, three series per knee | interactive, inside `tmux`, as the top of `3_get_oai.sh` says |
-| 4 | Lines up the three scans of each knee and builds the training cache | trial: `sbatch --export=ALL,TRIAL=1 cluster/mantis/4_prepare.slurm`, then full: `sbatch cluster/mantis/4_prepare.slurm` |
-| 5 | Trains on one GPU, then evaluates on the test split | trial: `sbatch --export=ALL,TRIAL=1 cluster/mantis/5_train.slurm`, then full: `sbatch cluster/mantis/5_train.slurm` |
+| Prepare | `sbatch --time=12:00:00 --export=ALL,FIRST=1 cluster/mantis/4_prepare.slurm` | `sbatch cluster/mantis/4_prepare.slurm` |
+| Train | `sbatch --time=12:00:00 --mem=64G --export=ALL,FIRST=1 cluster/mantis/5_train.slurm` | `sbatch cluster/mantis/5_train.slurm` |
 
-`squeue -u $USER` shows your jobs. Each job writes its log as `<job name>-<job id>.log` in the folder you submitted it from.
-
-## What to check after each step
-
-* **Step 2** ends with the list of MOAKS items and how many abnormal cases each has.
-* **Step 3** writes `oai_series.csv`, which lists what was selected, and ends with the size of the OAI folder.
-* **Step 4 (trial)**: the last lines of the log say how many knees were prepared and which scans each one had. Every knee should have `sag_fs,cor,sag_3d`. If knees have only `sag_3d`, the other two series were not matched to the knee, and the log will help me fix it. `work_trial/check_first_knee/reference.html` shows the first knee with the regions drawn over each scan, and they should sit on the anatomy.
-* **Step 5 (trial)**: the log shows the seconds one epoch took on the 20 trial knees. From that we can estimate the full run, which is 30 epochs over all the training knees.
-* **Step 5 (full)**: `runs/<run>/eval_test/summary.md` has the results, including the agreement with the OAI readers next to the agreement between two expert readers.
-
-## A small first run
-
-Put `SUBSET=300` in front of the step 3 command to download about 300 knees instead of all of them. Steps 4 and 5 then use only the knees that are there. A later run with a larger number, or without `SUBSET`, adds the rest.
+The prepared knees go to `work_full_first` and `work_full`, and the runs to `runs/full_first_*` and `runs/full_*`. Nothing of the first version is changed.
 
 ## Notes
 

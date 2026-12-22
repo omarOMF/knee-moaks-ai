@@ -2,19 +2,17 @@
 
 Architecture
 ------------
-* 2.5D encoder: every ``slice_stride``-th sagittal slice is read with its two neighbours as a
-  3-channel image by an ImageNet CNN (timm). Features at stride 8 and 16 are fused (FPN-style)
-  and the slice maps stacked into a feature volume; a small 3-D block mixes neighbouring slices.
-* Several scans per knee (fat-suppressed sagittal, coronal, DESS; see series.py), already on one grid:
-  the same encoder reads each, a learned embedding tells it which scan it is, and at every location a
-  gate weighs the scans (softmax over the scans present), so a missing scan is simply left out. The
-  gate weights are reported: they show which scan a finding was read from.
-* The volume is brought back to stride 4 with the encoder's stride-4 features, so a cell is 4
-  voxels (2.8 mm at 0.7 mm): fine enough to tell a subchondral lesion from the cartilage above it.
-* Segmentation head (stride 4): the region classes in :data:`regions.SEG_CLASSES`, trained on
+* 2.5D encoder: every scan is read in its own slices, as acquired (the coronal from the front), each slice with its
+  two neighbours as a 3-channel image, by an ImageNet CNN (timm). No scan is resampled onto another one's grid.
+* The knee's shared grid: the features of each scan (stride 4, and 8 + 16 fused FPN-style) are looked up at the
+  same points of the knee, through the scan's position and alignment. A learned embedding tells the model which scan a
+  feature came from, and at every point a gate weighs the scans (softmax over the scans that cover it), so a missing
+  scan, or one that doesn't reach that far, is left out. The gate weights show which scan a finding was read from.
+* Cells of 1.4 mm carry the grading; a small 3-D block at 2.8 mm mixes neighbouring cells first.
+* Segmentation head (one label per cell): the region classes in :data:`regions.SEG_CLASSES`, trained on
   3DReasonKnee's masks; at prediction it tells each MOAKS item where to look.
 * Region-restricted attention pooling: every MOAKS target has a learned query; it attends over
-  the cells of its region (dilated by two cells in-plane) and the attended embedding is
+  the cells of its region (and a rim of 5.6 mm around it) and the attended embedding is
   classified into the target's grades, together with the strongest response in the region (so a small lesion
   counts before attention has learned to find it) and a whole-knee term.
 * Heat map: for each finding, how much each location added to the predicted abnormal grade over normal. It
@@ -57,6 +55,7 @@ class KneeMoaksNet(nn.Module):
         if not self.targets:
             raise ValueError("no targets to model")
         self.stride = cfg.slice_stride
+        self.rim = max(1, round(cfg.rim_mm / (cfg.cell * cfg.spacing_mm)))
         C, E = cfg.width, cfg.embed
         self.n_series = len(cfg.series)
         self.encoder, (c4, c8, c16) = _encoder(cfg.backbone, cfg.pretrained)
@@ -130,74 +129,102 @@ class KneeMoaksNet(nn.Module):
         """Per region group, the channel-wise maximum of the embedding over the region's cells: (B, G, Emb)."""
         out = []
         for g in range(gm.shape[1]):
-            w = gm[:, g : g + 1]  # B, 1, N
-            out.append((E + torch.log(w.clamp_min(1e-4)) * 10.0).amax(-1))
+            pen = torch.log(gm[:, g : g + 1].clamp_min(1e-4)) * 10.0  # B, 1, N
+            with torch.no_grad():  # find the maximum without keeping a copy of E per region
+                idx = (E + pen).argmax(-1, keepdim=True)
+            out.append((E.gather(-1, idx) + pen.expand(-1, E.shape[1], -1).gather(-1, idx)).squeeze(-1))
         return torch.stack(out, 1)
 
-    def feature_shape(self, D: int, H: int, W: int) -> tuple[int, int, int]:
-        return (math.ceil(D / self.stride), H // 8, W // 8)
+    def _points(self, cell: int, step: int, dev) -> torch.Tensor:
+        """Grid voxels (d, h, w, 1) at the centres of the cells: (D', h, w, 4)."""
+        D, H, W = self.cfg.shape
+        d = torch.arange(0, D, step, device=dev, dtype=torch.float32)
+        h = torch.arange(H // cell, device=dev, dtype=torch.float32) * cell + self.cfg.cell // 2 + (cell - self.cfg.cell) / 2
+        w = torch.arange(W // cell, device=dev, dtype=torch.float32) * cell + self.cfg.cell // 2 + (cell - self.cfg.cell) / 2
+        g = torch.stack(torch.meshgrid(d, h, w, indexing="ij"), -1)
+        return torch.cat([g, torch.ones_like(g[..., :1])], -1)
 
     @staticmethod
-    def _fuse(f: torch.Tensor, gate: nn.Module, emb: torch.Tensor, pres: torch.Tensor):
-        """f: (B, S, D', C, h, w) per-scan features -> (B, D', C, h, w) and the weights (B, S, D', h, w)."""
+    def _look_up(f: torch.Tensor, pts: torch.Tensor, m: torch.Tensor, size: torch.Tensor, step: int, red: int):
+        """Features f (n, C, h, w) of one scan at grid points: (D', C, h', w') and which points the scan covers."""
+        # positions need full precision: in bfloat16 a column number would be rounded by a pixel or two
+        with torch.autocast(f.device.type, enabled=False):
+            q = pts @ m.T.float()  # slice, row, column in the scan
+            inside = ((q[..., :3] >= -0.5) & (q[..., :3] <= size - 0.5)).all(-1)
+            n, _, h, w = f.shape
+            # normalized to [-1, 1] over the feature volume, in grid_sample's order (column, row, slice)
+            g = torch.stack([2 * (q[..., 2] / red + 0.5) / w - 1, 2 * (q[..., 1] / red + 0.5) / h - 1,
+                             2 * (q[..., 0] / step + 0.5) / n - 1], -1)
+            v = F.grid_sample(f.permute(1, 0, 2, 3)[None].float(), g[None], mode="bilinear", padding_mode="border", align_corners=False)
+        return v[0].permute(1, 0, 2, 3), inside
+
+    @staticmethod
+    def _fuse(f: torch.Tensor, gate: nn.Module, emb: torch.Tensor, cover: torch.Tensor):
+        """f: (B, S, D', C, h, w) per-scan features, cover (B, S, D', h, w) -> (B, D', C, h, w) and the weights."""
         B, S, Dp, C, h, w = f.shape
         f = f + emb.view(1, S, 1, C, 1, 1)
-        g = gate(f.flatten(0, 2)).view(B, S, Dp, 1, h, w).float()
-        g = g.masked_fill(~pres.view(B, S, 1, 1, 1, 1), -1e4)
-        wts = g.softmax(1).to(f.dtype)
-        return (wts * f).sum(1), wts.squeeze(3)
+        g = gate(f.flatten(0, 2)).view(B, S, Dp, h, w).float()
+        wts = g.masked_fill(~cover, -1e4).softmax(1) * cover
+        return (wts.unsqueeze(3).to(f.dtype) * f).sum(1), wts
 
-    def _features(self, x: torch.Tensor, present: torch.Tensor):
-        """Fine features (B, C/2, D', H/4, W/4), segmentation logits (B, n_seg, D', H/4, W/4) and the
-        per-scan weights at stride 8 (B, S, D', H/8, W/8)."""
-        B, S, D, H, W = x.shape
-        keep = torch.nonzero(present.any(0)).flatten()  # scans present in at least one knee of the batch
-        xk, pk = x[:, keep], present[:, keep]
-        Sk = len(keep)
-        xk = (xk.float() / 255.0 - 0.45) / 0.25
-        centres = torch.arange(0, D, self.stride, device=x.device)
-        idx = torch.stack([centres - 1, centres, centres + 1], 1).clamp(0, D - 1)
-        xs = xk[:, :, idx]  # B, S', D', 3, H, W
-        Dp = xs.shape[2]
-        f4, f8, f16 = self.encoder(xs.flatten(0, 2))
+    def _features(self, x: dict[str, torch.Tensor]):
+        """Cell features (B, C/2, D', h, w), segmentation logits (B, n_seg, D', h, w) and the per-scan weights
+        at twice the cell size (B, S, D', h/2, w/2)."""
+        c = self.cfg
+        pix = (x["pix"][x["win"]].float() / 255.0 - 0.45) / 0.25  # N, 3, H, W
+        f4, f8, f16 = self.encoder(pix)
         f = self.lat8(f8) + F.interpolate(self.lat16(f16), size=f8.shape[-2:], mode="bilinear", align_corners=False)
-        h, w = f.shape[-2:]
-        f, w8 = self._fuse(f.view(B, Sk, Dp, -1, h, w), self.gate8, self.series_emb8[keep], pk)
-        f = f.permute(0, 2, 1, 3, 4).contiguous()  # B, C, D', h, w
+        l4 = self.lat4(f4)
+        B, S = x["span"].shape[:2]
+        fused = []
+        weights = None
+        for feat, red, cell, gate, emb in ((f, 8, 2 * c.cell, self.gate8, self.series_emb8),
+                                           (l4, 4, c.cell, self.gate4, self.series_emb4)):
+            pts = self._points(cell, c.slice_stride, pix.device)
+            vol = feat.new_zeros((B, S, pts.shape[0], feat.shape[1], *pts.shape[1:3]))
+            cover = torch.zeros((B, S, *pts.shape[:3]), dtype=torch.bool, device=pix.device)
+            rows = []
+            for b in range(B):
+                for s in range(S):
+                    a, n, step = (int(v) for v in x["span"][b, s])
+                    if n == 0:
+                        rows.append(vol[b, s])
+                        continue
+                    v, cover[b, s] = self._look_up(feat[a : a + n], pts, x["map"][b, s], x["size"][b, s], step, red)
+                    rows.append(v.to(feat.dtype))
+            o, w = self._fuse(torch.stack(rows).view(B, S, *rows[0].shape), gate, emb, cover)
+            fused.append(o)
+            weights = w if weights is None else weights
+        f, l4 = fused  # B, D', C, h, w
+        Dp = f.shape[1]
+        f = f.permute(0, 2, 1, 3, 4).contiguous()
         f = f + self.mix(f)
         fm = f.permute(0, 2, 1, 3, 4).flatten(0, 1)
-        l4 = self.lat4(f4)
-        l4, _ = self._fuse(l4.view(B, Sk, Dp, *l4.shape[1:]), self.gate4, self.series_emb4[keep], pk)
         l4 = l4.flatten(0, 1)
         s4 = torch.cat([F.interpolate(fm, size=l4.shape[-2:], mode="bilinear", align_corners=False), l4], 1)
         u = self.seg_up(s4)
         seg = self.seg_head(u)
         seg = seg.view(B, Dp, -1, *seg.shape[-2:]).permute(0, 2, 1, 3, 4)
         u = u.view(B, Dp, -1, *u.shape[-2:]).permute(0, 2, 1, 3, 4)
-        weights = torch.zeros(B, S, Dp, h, w, device=x.device, dtype=w8.dtype)
-        weights[:, keep] = w8
         return u, seg, weights
 
-    def forward(self, x: torch.Tensor, present: torch.Tensor | None = None, regions_onehot: torch.Tensor | None = None,
-                return_maps: bool = False):
-        """x: (B, S, D, H, W) uint8 scans on one grid (or (B, D, H, W) for one scan); present: (B, S) bool.
-        regions_onehot: (B, n_seg, D', H/4, W/4) true regions to pool over."""
-        if x.dim() == 4:
-            x = x.unsqueeze(1)
-        if present is None:
-            present = torch.ones(x.shape[:2], dtype=torch.bool, device=x.device)
-        present = present.to(x.device).bool()
-        f, seg_logits, series_w = self._features(x, present)
+    def region_cells(self, rp: torch.Tensor) -> torch.Tensor:
+        """Per region group, how much each cell belongs to it, with the rim: (B, G, N)."""
+        gm = torch.einsum("gc,bcdhw->bgdhw", self.group_classes, rp)
+        gm = F.max_pool3d(gm, kernel_size=(3, 2 * self.rim + 1, 2 * self.rim + 1), stride=1, padding=(1, self.rim, self.rim))
+        gm = gm.flatten(2)
+        fg = (1.0 - rp[:, 0]).flatten(1).unsqueeze(1)  # B, 1, N
+        return torch.where(gm.sum(-1, keepdim=True) < 1.0, fg.expand_as(gm), gm)  # empty region: whole knee
+
+    def forward(self, x: dict[str, torch.Tensor], regions_onehot: torch.Tensor | None = None, return_maps: bool = False):
+        """x: a batch from :func:`kneemoaks_ai.data.pack`. regions_onehot: (B, n_seg, D', h, w) true regions to pool over."""
+        f, seg_logits, series_w = self._features(x)
         probs = seg_logits.float().softmax(1)
         rp = regions_onehot if regions_onehot is not None else probs.detach()
-
-        gm = torch.einsum("gc,bcdhw->bgdhw", self.group_classes, rp)
-        gm = F.max_pool3d(gm, kernel_size=(3, 5, 5), stride=1, padding=(1, 2, 2))  # take in the region's rim
+        gm = self.region_cells(rp)
         B = f.shape[0]
-        gm = gm.flatten(2)  # B, G, N
         fg = (1.0 - rp[:, 0]).flatten(1).unsqueeze(1)  # B, 1, N
         fg = torch.where(fg.sum(-1, keepdim=True) < 1.0, torch.ones_like(fg), fg)
-        gm = torch.where(gm.sum(-1, keepdim=True) < 1.0, fg.expand_as(gm), gm)  # empty region: whole knee
 
         e = self.proj(f).float()
         Dp, h, w = e.shape[-3:]
