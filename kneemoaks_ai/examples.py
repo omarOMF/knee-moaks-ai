@@ -13,55 +13,92 @@ STYLE = """body{margin:0;background:#1C1C1E;color:#F2F2F7;font:15px/1.5 -apple-s
 main{max-width:900px;margin:0 auto;padding:32px 20px 60px}h1{font-size:24px;margin:0 0 6px}h2{font-size:18px;margin:36px 0 6px}
 p{color:#AEAEB2;margin:6px 0 14px}a{color:#64B5FF;margin-right:18px}table{width:100%;border-collapse:collapse;margin-top:12px}
 th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #3A3A3C}th{color:#AEAEB2;font-weight:600}
-td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}.same{color:#30D158}.off{color:#FF9F0A}"""
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}#all th{cursor:pointer}summary{cursor:pointer;color:#AEAEB2}.same{color:#30D158}.off{color:#FF9F0A}"""
 
 
-def pick(work: Path, n: int) -> list[str]:
+def pick(work: Path, n: int | None) -> list[str]:
     """Test knees chosen by the readers' grades alone (most abnormal findings first), never by how the model did."""
     manifest, _, y = load_prepared(work)
     test = manifest[(manifest.split == "test") & manifest.study_id.isin(y.index) & (manifest.status != "ok (no mask)")]
     count = (y.loc[test.study_id] > 0).sum(axis=1)
     first = test.assign(n=count.to_numpy()).sort_values(["n", "study_id"], ascending=[False, True])
+    if n is None:
+        return list(first.study_id)
     return list(first.drop_duplicates("patient_id").study_id.head(n))
 
 
-def write_examples(checkpoint: Path, work: Path, out: Path, n: int = 5, device: str | None = None,
+def compare(pred, ref) -> dict:
+    """Model against readers for one knee, over the items the readers graded."""
+    truth = {t.name: int(g) for t, g in zip(ref.targets, ref.probs.argmax(1))}
+    rows, same = [], 0
+    found = false_alarms = abnormal = 0
+    grades = pred.grades
+    for k, t in enumerate(pred.targets):
+        if t.name not in truth:
+            continue
+        g, m, flag = truth[t.name], int(grades[k]), pred.flagged(k)
+        same += m == g
+        abnormal += g > 0
+        found += g > 0 and flag
+        false_alarms += g == 0 and flag
+        if g > 0 or flag:
+            rows.append((t.label, g, m, float(pred.p_abnormal[k])))
+    return {"items": len(truth), "same": same, "agree": same / max(1, len(truth)), "abnormal": abnormal,
+            "found": found, "false_alarms": false_alarms, "rows": rows}
+
+
+SORT = """<script>
+document.querySelectorAll('#all th').forEach((h,c)=>h.onclick=()=>{const b=document.querySelector('#all tbody');
+const d=h.dataset.d==='1'?-1:1;h.dataset.d=d;const v=r=>parseFloat(r.cells[c].dataset.v??r.cells[c].textContent);
+[...b.rows].sort((x,y)=>d*(v(y)-v(x))).forEach(r=>b.append(r))});</script>"""
+
+
+def write_examples(checkpoint: Path, work: Path, out: Path, n: int | None = 5, device: str | None = None,
                    eval_summary: dict | None = None, log=print) -> Path:
+    """Pages for ``n`` test knees (None: all), numbered from the highest to the lowest exact agreement."""
     out.mkdir(parents=True, exist_ok=True)
-    body = []
-    for i, sid in enumerate(pick(work, n), 1):
+    for old in out.glob("knee*_*.html"):
+        old.unlink()
+    knees = []
+    sids = pick(work, n)
+    for i, sid in enumerate(sids):
         ref, pred = reference_read(work, sid), predict_prepared(checkpoint, work, sid, device)
-        write_report(ref, out / f"knee{i}_readers.html",
+        write_report(ref, out / f"tmp{i}_readers.html",
                      note="The OAI readers' MOAKS grades and the regions they were read in (no model).")
-        write_report(pred, out / f"knee{i}_model.html", eval_summary,
+        write_report(pred, out / f"tmp{i}_model.html", eval_summary,
                      note="The model's read of a knee it was not trained on. Research use only.")
-        truth = {t.name: int(g) for t, g in zip(ref.targets, ref.probs.argmax(1))}
-        rows, same, close = [], 0, 0
-        for k, t in enumerate(pred.targets):
-            g = truth.get(t.name)
-            if g is None:
-                continue
-            m = int(pred.grades[k])
-            same += m == g
-            if g > 0:
-                ok = m == g
-                rows.append(f"<tr><td>{html.escape(t.label)}</td><td class=n>{g}</td>"
-                            f"<td class='n {'same' if ok else 'off'}'>{m}</td>"
-                            f"<td class=n>{float(pred.p_abnormal[k]):.0%}</td></tr>")
-        found = sum(1 for k, t in enumerate(pred.targets) if truth.get(t.name, 0) > 0 and pred.flagged(k))
-        extra = sum(1 for k, t in enumerate(pred.targets) if truth.get(t.name) == 0 and pred.flagged(k))
-        side = html.escape(str(pred.study["knee_side"]))
-        body.append(f"<h2>Knee {i} ({side.lower()})</h2><a href='knee{i}_model.html'>Model's read</a>"
-                    f"<a href='knee{i}_readers.html'>OAI readers' read</a>"
-                    f"<p>The readers graded {len(rows)} items abnormal. The model flagged {found} of them, and flagged "
-                    f"{extra} that the readers graded normal. It gave the same grade on {same} of {len(truth)} items.</p>"
-                    "<table><tr><th>Items the readers graded abnormal</th><th class=n>Readers</th><th class=n>Model</th>"
-                    f"<th class=n>Model's probability of abnormal</th></tr>{''.join(rows)}</table>")
-        log(f"  knee {i}: {sid}")
+        knees.append({"i": i, "sid": sid, "side": str(pred.study["knee_side"]).lower(), **compare(pred, ref)})
+        log(f"  {i + 1}/{len(sids)}")
+    knees.sort(key=lambda k: (-k["agree"], k["sid"]))
+    digits = max(2, len(str(len(knees))))
+    summary, detail = [], []
+    for r, k in enumerate(knees, 1):
+        name = f"knee{r:0{digits}d}_{100 * k['agree']:.0f}pct"
+        for kind in ("model", "readers"):
+            (out / f"tmp{k['i']}_{kind}.html").replace(out / f"{name}_{kind}.html")
+        links = f"<a href='{name}_model.html'>Model</a><a href='{name}_readers.html'>Readers</a>"
+        caught = k["found"] / k["abnormal"] if k["abnormal"] else -1
+        summary.append(f"<tr><td data-v={-r}><a href='#k{r}'>Knee {r}</a></td><td class=n data-v={k['agree']:.4f}>"
+                       f"{k['agree']:.0%}</td><td class=n>{k['abnormal']}</td><td class=n data-v={caught:.4f}>"
+                       f"{k['found']} of {k['abnormal']}</td><td class=n>{k['false_alarms']}</td><td data-v=0>{links}</td></tr>")
+        rows = "".join(f"<tr><td>{html.escape(l)}</td><td class=n>{g}</td><td class='n {'same' if g == m else 'off'}'>{m}</td>"
+                       f"<td class=n>{q:.0%}</td></tr>" for l, g, m, q in k["rows"])
+        detail.append(f"<h2 id=k{r}>Knee {r} ({html.escape(k['side'])})</h2>{links}<p>Same grade on {k['same']} of {k['items']} "
+                      f"items ({k['agree']:.0%}). The model flagged {k['found']} of the {k['abnormal']} items the readers graded "
+                      f"abnormal, and {k['false_alarms']} that they graded normal.</p><details><summary>Items that either one "
+                      "called abnormal</summary><table><tr><th>Item</th><th class=n>Readers</th><th class=n>Model</th>"
+                      f"<th class=n>Model's probability of abnormal</th></tr>{rows}</table></details>")
+        log(f"  {name}: {k['sid']}")
+    which = ("These are all the test knees." if n is None else
+             "They were chosen because the readers found the most abnormalities in them, not by how well the model did.")
     f = out / "index.html"
     f.write_text("<!DOCTYPE html><html lang=en><meta charset=utf-8><meta name=viewport content='width=device-width,"
-                 f"initial-scale=1'><title>Knee MOAKS AI: example knees</title><style>{STYLE}</style><main>"
-                 "<h1>Example knees from the test set</h1><p>The model was not trained on these knees. They were chosen "
-                 "because the readers found the most abnormalities in them, not by how well the model did.</p>"
-                 + "".join(body) + "</main></html>", encoding="utf-8")
+                 f"initial-scale=1'><title>Knee MOAKS AI: test knees</title><style>{STYLE}</style><main>"
+                 f"<h1>Model and OAI readers on {len(knees)} test knees</h1><p>The model was not trained on these knees. {which} "
+                 "They are listed from the highest to the lowest agreement, meaning the share of items with exactly the same "
+                 "grade. A knee with few abnormal findings tends to score high because most of its items are 0, so look at the "
+                 "abnormal items found as well. Click a heading to sort by it.</p><table id=all><thead><tr><th>Knee</th>"
+                 "<th class=n>Same grade</th><th class=n>Abnormal items (readers)</th><th class=n>Found by the model</th>"
+                 f"<th class=n>False alarms</th><th>Open</th></tr></thead><tbody>{''.join(summary)}</tbody></table>"
+                 + "".join(detail) + f"</main>{SORT}</html>", encoding="utf-8")
     return f

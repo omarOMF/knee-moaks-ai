@@ -42,4 +42,4 @@ Put `SUBSET=300` in front of the step 3 command to download about 300 knees inst
 
 ## Pages to show people
 
-`sbatch cluster/mantis/6_examples.slurm <run folder>` makes web pages of 5 test knees, with the model's read next to the OAI readers' read, and zips them as `knee_examples.zip` in the run folder. Copy the zip to your computer, unzip it and open `index.html`.
+`sbatch cluster/mantis/6_examples.slurm <run folder>` makes web pages of every test knee (or a few, with `--export=ALL,N=5`), with the model's read next to the OAI readers' read, sorted by agreement, and zips them as `knee_examples.zip` in the run folder. Copy the zip to your computer, unzip it and open `index.html`.

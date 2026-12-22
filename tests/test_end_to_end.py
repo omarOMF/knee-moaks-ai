@@ -188,20 +188,23 @@ def _one(out, row):
     return p
 
 
-def test_examples_match_a_fresh_prediction(run):
-    from kneemoaks_ai.examples import pick, write_examples
+def test_examples_are_sorted_by_agreement(run):
+    from kneemoaks_ai.examples import compare, pick, write_examples
     from kneemoaks_ai.predict import predict_prepared, reference_read
 
     out, _, _, manifest, ckpt = run
-    f = write_examples(ckpt, out / "work", out / "examples", n=2, device="cpu", log=lambda *_: None)
+    f = write_examples(ckpt, out / "work", out / "examples", n=None, device="cpu", log=lambda *_: None)
     page = f.read_text()
-    sids = pick(out / "work", 2)
-    split = manifest.set_index("study_id").split
-    assert all(split[s] == "test" for s in sids)
-    for i, s in enumerate(sids, 1):
-        assert (out / "examples" / f"knee{i}_model.html").stat().st_size > 50_000
-        assert (out / "examples" / f"knee{i}_readers.html").stat().st_size > 50_000
-        assert f"href='knee{i}_model.html'" in page and s.split("/")[0] not in page
+    sids = pick(out / "work", None)
+    assert set(sids) == set(manifest[manifest.split == "test"].study_id)
+    assert not any(s.split("/")[0] in page for s in sids)
+    want = []
+    for s in sids:
         p, r = predict_prepared(ckpt, out / "work", s, "cpu"), reference_read(out / "work", s)
-        assert p.volume.shape == r.volume.shape and (p.volume == r.volume).all()
-        assert np.allclose(p.probs.sum(1), 1, atol=1e-3)
+        assert (p.volume == r.volume).all()
+        c = compare(p, r)
+        assert 0 <= c["found"] <= c["abnormal"] <= c["items"] and c["same"] <= c["items"]
+        want.append(c["agree"])
+    names = sorted(x.name for x in (out / "examples").glob("knee*_model.html"))
+    assert [n.split("_")[1] for n in names] == [f"{100 * a:.0f}pct" for a in sorted(want, reverse=True)]
+    assert all(f"href='{n}'" in page for n in names) and not list((out / "examples").glob("tmp*"))
