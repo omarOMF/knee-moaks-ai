@@ -137,8 +137,10 @@ def predict_loader(model, loader, device, amp: bool, overlap: "Overlap | None" =
         if overlap is not None:
             overlap.add(out["seg_logits"], batch["seg"].to(device))
         probs.append(out["logits"].float().softmax(-1).cpu().numpy())
-        ys.append(batch["y"].numpy())
-        idxs.append(batch["idx"].numpy())
+        # copies: a view would keep each batch's shared memory from the loading processes open, and over about
+        # a thousand scans that runs into the limit on open files
+        ys.append(batch["y"].numpy().copy())
+        idxs.append(batch["idx"].numpy().copy())
     return np.concatenate(probs), np.concatenate(ys), np.concatenate(idxs)
 
 

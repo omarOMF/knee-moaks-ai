@@ -14,6 +14,7 @@
 set -eo pipefail
 source "${KM_CODE_FULL:-$HOME/knee-moaks-ai-full}/cluster/mantis/env.sh"
 conda activate "$KM_ENV"
+ulimit -n "$(ulimit -Hn)" || true   # as many open files as this node allows
 nvidia-smi --query-gpu=name,memory.total --format=csv
 python - <<'PY'
 import sys, torch

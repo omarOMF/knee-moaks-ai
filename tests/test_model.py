@@ -174,3 +174,35 @@ def test_only_soft_tissue_findings_color_their_whole_part():
     bone = SimpleNamespace(region_key="femur_medial_central_BML", category="BML", roi=("medial_central_femur",))
     assert fill_of(tear, seg) == [horn] and part_center(seg, [horn]) == [3, 4, 5]
     assert fill_of(bone, seg) == [] and fill_of(tear, np.zeros_like(seg)) == []
+
+
+def test_scoring_many_knees_does_not_keep_files_open():
+    import os
+
+    from torch.utils.data import DataLoader
+
+    import kneemoaks_ai.train as T
+
+    if not os.path.isdir("/proc/self/fd"):
+        return
+
+    class Many(torch.utils.data.Dataset):
+        def __len__(self):
+            return 120
+
+        def __getitem__(self, i):
+            return {"y": torch.zeros(4, dtype=torch.long), "idx": i, "scans": torch.zeros(1)}
+
+    class Net(torch.nn.Module):
+        seen = []
+
+        def forward(self, x):
+            self.seen.append(len(os.listdir("/proc/self/fd")))
+            return {"logits": torch.zeros(len(x), 4, 2), "seg_logits": None}
+
+    old, T.to_device = T.to_device, lambda x, d: x
+    try:
+        _, _, idx = T.predict_loader(Net(), DataLoader(Many(), batch_size=2, num_workers=2), torch.device("cpu"), False)
+    finally:
+        T.to_device = old
+    assert list(idx) == list(range(120)) and Net.seen[-1] - Net.seen[9] < 20
