@@ -116,8 +116,13 @@ def cmd_show(a):
 
 
 def cmd_examples(a):
-    from .examples import write_examples
+    from .examples import write_examples, write_showcase
 
+    if a.showcase:
+        f = write_showcase(Path(a.checkpoint), Path(a.work), Path(a.out), n=a.n, device=a.device,
+                           eval_summary=_find_eval(Path(a.checkpoint)), log=_log)
+        _log(f"Open {f}")
+        return
     f = write_examples(Path(a.checkpoint), Path(a.work), Path(a.out), n=None if a.all else a.n, device=a.device,
                        eval_summary=_find_eval(Path(a.checkpoint)), log=_log)
     _log(f"Open {f}")
@@ -340,6 +345,8 @@ def main(argv=None):
     s.add_argument("--out", required=True)
     s.add_argument("--n", type=int, default=5)
     s.add_argument("--all", action="store_true", help="every test knee")
+    s.add_argument("--showcase", action="store_true",
+                   help="--n knees each: complex and read well, complex and read poorly, typical (needs evaluate first)")
     s.add_argument("--device")
     s.set_defaults(fn=cmd_examples)
 

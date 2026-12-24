@@ -251,3 +251,25 @@ def test_prepare_again_the_same_knees(run):
     a, b = (np.load(m.set_index("study_id").file[again.study_id[0]]) for m in (first, again))
     assert all((a[k] == b[k]).all() for k in ("scan_cor", "scan_sag_3d", "seg"))
     assert np.allclose(a["map_cor"], b["map_cor"], atol=1e-3)  # the alignment search rounds differently from run to run
+
+
+def test_showcase_knees_are_chosen_by_how_the_model_did(run, tmp_path):
+    import shutil
+
+    from kneemoaks_ai.evaluate import evaluate
+    from kneemoaks_ai.examples import showcase_knees, write_showcase
+
+    out, _, _, manifest, ckpt = run
+    here = tmp_path / "best.pt"
+    shutil.copy(ckpt, here)
+    with pytest.raises(FileNotFoundError):
+        showcase_knees(here, out / "work", 1)
+    evaluate(out / "work", here, tmp_path / "eval_test", device="cpu", n_boot=2, log=lambda *_: None)
+    got = showcase_knees(here, out / "work", 1)
+    ids = [s for v in got.values() for s in v]
+    assert ids and len({s.split("/")[0] for s in ids}) == len(ids)
+    assert set(ids) <= set(manifest[manifest.split == "test"].study_id)
+    page = write_showcase(here, out / "work", tmp_path / "show", 1, "cpu", log=lambda *_: None).read_text()
+    assert not any(s.split("/")[0] in page for s in ids)
+    links = [p.name for p in (tmp_path / "show").glob("*_model.html")]
+    assert len(links) == len(ids) and all(f"href='{n}'" in page for n in links)
